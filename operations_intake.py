@@ -21,6 +21,7 @@ import itertools
 from datetime import date, datetime, timedelta, timezone
 import graph_import as graph
 import intake_formats as formats
+import email_deadlines
 
 AREA = {'Florence': 2515846899388292, 'Columbia': 8067039099834244}
 SEARCH_SHEETS = {**AREA, 'History':3889686678294404}
@@ -29,7 +30,8 @@ GUARD = threading.Lock()
 EXTRA = ['Portal Project ID', 'Portal Work Order', 'Portal NTP Due Date',
          'Portal Intake Key', 'Portal Job Type', 'Portal Incident ID',
          'Portal Claimed By', 'Assigned Technician', 'Portal Assigned At',
-         'Portal Email Threads', 'Portal Email Updated At','Portal Field Document Review','Portal CRQ ID']
+         'Portal Email Threads', 'Portal Email Updated At','Portal Field Document Review','Portal CRQ ID',
+         'Portal Email Due Date', 'Portal Email Due Updated At', 'Portal Email Due Source', 'Portal Email Due Instruction']
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -398,6 +400,7 @@ def message_item(store, message, attachments):
     # New jobs require affirmative Spectrum evidence, not just a PID or city.
     if not confirmed_scope and not linked and not locate(store,item):
         raise ValueError('Spectrum work scope is not established. Office review required before creating a job.')
+    item['email_deadline'] = email_deadlines.completion_deadline(message, item['body'])
     return item
 
 def save_message(store, token, message, item, attachments, key, state, db=None):
@@ -440,8 +443,9 @@ def save_message(store, token, message, item, attachments, key, state, db=None):
     closed = market=='History' or bool(old and (str(old.get('Portal Billing Status','')) == 'Submitted' or re.search(r'complete|billed',str(old.get('Status','')),re.I)))
     if item['ntp_due'] and not closed and newer:
         values['Portal NTP Due Date'] = item['ntp_due']
-        if jobtype in {'Standard','Project'}:
+        if jobtype in {'Standard','Project'} and not old.get('Portal Email Due Date'):
             values['Due Date'] = internal_due(item['ntp_due'])
+    values.update(email_deadlines.deadline_values(item, old, message, key, not closed, jobtype))
     if jobtype=='CRQ' and item.get('planned_date') and not closed and newer and not old.get('Portal Planning Audit') and not old.get('Portal Office Due Date'):
         values.update({'Portal Planned Date':item['planned_date'],'Due Date':item['planned_date'],'Portal Work Shift':item.get('work_shift') or old.get('Portal Work Shift') or 'Night'})
         ensure_columns(store,sid,['Portal Planned Date','Portal Work Shift'])
