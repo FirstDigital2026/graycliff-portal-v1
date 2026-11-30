@@ -82,6 +82,25 @@ class ReconciliationTests(unittest.TestCase):
         self.assertTrue(intake.retained_import(store,'a'*64,'history:99'))
         self.assertFalse(intake.retained_import(store,'a'*64,'history:100'))
 
+    def test_forwarded_work_order_with_matching_zip_supplies_maxton_site(self):
+        body = '3998 Claussen Road, Florence, SC\nFrom: Spectrum\nAttached is a WO for 901 Fictional Rd. Maxton, NC. Please reach out.'
+        message = self.message(body, 'FW: [EXTERNAL] FW: PO Number for NTP 9999911 PRISM 7999991 Created/Revised.')
+        item = intake.parse(message, [{'name':'WO_9999911.zip'}])
+        self.assertEqual((item['address'],item['city'],item['market'],item['wo']), ('901 Fictional Rd','Maxton','Florence','9999911'))
+        self.assertEqual(intake.parse(message,[{'name':'WO_9999912.zip'}])['address'], '')
+
+    def test_failed_confirmation_follows_a_job_transferred_to_history(self):
+        store=Store('History', **{'Task Name':'901 Fictional Rd','Portal Project ID':'7999991','Status':'Billed'})
+        values={'Message Key':'a'*64,'State':'Import failed','Detail':'Failed while confirming import. OperationalError.',
+                'Job Key':'florence:1','Subject':'Re: PID 7999991 - 901 Fictional Rd'}
+        store.list_row_attachments=Mock(return_value=[{'name':'Unrelated.eml'}])
+        with patch.object(intake,'audit') as audit:
+            self.assertFalse(intake.reconcile_confirmed_import(store,1,values))
+            audit.assert_not_called()
+            store.list_row_attachments.return_value=[{'name':'Email-'+('a'*20)+'.eml'}]
+            self.assertTrue(intake.reconcile_confirmed_import(store,1,values))
+            self.assertEqual(audit.call_args.kwargs['Job Key'],'history:99')
+
     def test_existing_thread_keeps_completed_job_and_records_incident(self):
         store=Store(**{'Task Name':'902 Fictional Hwy','Portal Job Type':'Outage','Portal Incident ID':'EV-FICTIONAL','Portal Email Threads':'["fictional-thread"]','Status':'Field complete'})
         message=dict(self.message('Spectrum'),conversationId='fictional-thread')

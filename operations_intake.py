@@ -120,6 +120,23 @@ def category_for_message(subject, body):
     return 'Outage' if incident and dispatch else category
 
 
+def forwarded_work_order_site(body, attachments, work_order):
+    """Use an explicit work-order handoff backed by the matching ZIP package."""
+    if not work_order or not any(
+        re.fullmatch(r'WO[_ -]'+re.escape(work_order)+r'\.zip', str(a.get('name','')), re.I)
+        for a in attachments
+    ):
+        return None
+    pattern = (r'\bAttached\s+is\s+(?:a|the)\s+(?:WO|work\s+order)\s+for\s+'
+               r'('+formats.STREET+r')\.?\s*,?\s+([A-Za-z][A-Za-z .\'-]{1,34}?)\s*,\s*(SC|NC)\b')
+    sites = {(normalized_address(m[1]), m[2].strip().lower(), m[3].upper()):
+             (m[1].strip(), m[2].strip().title(), m[3].upper())
+             for m in re.finditer(pattern, body, re.I)}
+    if len(sites) > 1:
+        raise ValueError('Forwarded work order lists multiple sites. Office review required.')
+    return next(iter(sites.values()), None)
+
+
 def parse(message, attachments):
     subject = str(message.get('subject',''))
     body = graph._plain_text((message.get('body') or {}).get('content',''))
@@ -164,6 +181,9 @@ def parse(message, attachments):
         parsed.prism = pid.group(1)
     # Address in the subject is safer than a coordinator's address in a signature.
     ntp_location=bool(parsed.address and parsed.city and parsed.prism and parsed.work_order)
+    forwarded_site = forwarded_work_order_site(body, attachments, parsed.work_order) if ntp and not ntp_location else None
+    if forwarded_site and (not parsed.address or normalized_address(parsed.address) == normalized_address(forwarded_site[0])):
+        parsed.address, parsed.city, _ = forwarded_site
     address = re.search(r'\b('+formats.STREET+r')(?![A-Za-z])',subject,re.I)
     if address and not parsed.address:
         parsed.address = address.group(1).strip()
@@ -214,6 +234,12 @@ def parse(message, attachments):
         if matches:
             parsed.city = max(matches,key=len).title()
     parsed.market = graph._market_for(parsed.city,parsed.address)
+    if parsed.city.lower() == 'maxton' and (
+        (forwarded_site and forwarded_site[1:] == ('Maxton', 'NC'))
+        or re.search(r'\bMaxton\s*,?\s+NC\b', subject, re.I)
+        or re.match(r'^NC\b', parsed.state_zip, re.I)
+    ):
+        parsed.market = 'Florence'
     if parsed.city.lower() in {'cheraw','lynchburg'}:
         parsed.market = 'Florence'
     if parsed.city.lower() in {'orangeburg','barnwell','blair','summerton','edgefield'}:
@@ -724,6 +750,28 @@ def retained_import(store,key,jobkey):
     name='Email-'+key[:20]+'.eml'
     return any(a.get('name')==name for a in store.list_row_attachments(sid,matches[0]['id']))
 
+
+def reconcile_confirmed_import(store, ledger_id, values):
+    """Clear a failed confirmation only if the job still holds this exact email."""
+    key = str(values.get('Message Key',''))
+    jobkey = str(values.get('Job Key',''))
+    if not jobkey or not key or values.get('State') != 'Import failed' or not str(values.get('Detail','')).startswith('Failed while confirming import.'):
+        return False
+    if not retained_import(store, key, jobkey):
+        # Completed-sheet transfers assign a new row ID. Find the same job by
+        # its subject identifier and require the original attachment there too.
+        pid = re.search(r'\b(?:PID|PRISM(?:\s+ID)?)\s*[:#-]?\s*(\d{6,12})\b', str(values.get('Subject','')), re.I)
+        if not pid:
+            return False
+        found = locate(store, {'pid':pid[1], 'wo':'', 'address':'', 'city':''})
+        if not found or str(found[3].get('Portal Project ID','')) != pid[1]:
+            return False
+        jobkey = found[0].lower()+':'+str(found[2]['id'])
+        if not retained_import(store, key, jobkey):
+            return False
+    audit(store, ledger_id, key, State='Imported', Detail='Existing job and exact original email verified after import confirmation failed.', **{'Job Key':jobkey})
+    return True
+
 def terminal_receipt(db, key):
     """Trust an exact durable receipt, never a recap subject or a missing email."""
     with db() as connection:
@@ -773,6 +821,9 @@ def run(store, db):
         imported = graph.ensure_mail_folder(token,'Imported')
         review = graph.ensure_mail_folder(token,'Manual Review')
         failed = graph.ensure_mail_folder(token,'Import Failed')
+        ledger=store.get_sheet(sid,force=True)
+        for row in ledger.get('rows', []):
+            reconcile_confirmed_import(store, sid, vals(ledger, row))
         seed_imported_threads(store,token,imported,db)
         stats = {'created':0,'updated':0,'failed':0,'ignored':0,'replies':0}
         messages = graph.list_recent_messages(token,top=40)
@@ -780,7 +831,7 @@ def run(store, db):
         # held source, and never replay an uncertain portal save automatically.
         ledger=store.get_sheet(sid,force=True)
         reconciled=reconcile_terminal_receipts(store,db,sid,ledger)
-        holds={str(v.get('Message Key')):v for row in ledger.get('rows',[]) if (v:=vals(ledger,row)).get('State')=='Needs review' and str(v.get('Message Key')) not in reconciled and str(v.get('Detail','')).startswith(('Incident email contains multiple possible sites.', 'NTP completion date is missing.', 'Email format needs review: no reliable PID, NTP, CRQ or outage subject.'))}
+        holds={str(v.get('Message Key')):v for row in ledger.get('rows',[]) if (v:=vals(ledger,row)).get('State')=='Needs review' and str(v.get('Message Key')) not in reconciled and str(v.get('Detail','')).startswith(('Incident email contains multiple possible sites.', 'NTP completion date is missing.', 'Email format needs review: no reliable PID, NTP, CRQ or outage subject.', 'Area or job location is missing.'))}
         retry_keys=set()
         if holds:
             for held in graph.list_folder_messages(token,review,top=40):
