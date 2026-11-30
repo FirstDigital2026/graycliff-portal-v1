@@ -342,21 +342,31 @@ def dispatch(db,event_id,store=None):
 
 def backup_check(db):
     with db() as source:
-        path=Path(source.execute('PRAGMA database_list').fetchone()[2])
-        if not str(path) or str(path)=='.':return {'ok':False,'detail':'Database has no persistent file.'}
-        folder=path.parent/'graycliff-backups';folder.mkdir(exist_ok=True)
-        target=folder/('graycliff-'+datetime.now(timezone.utc).strftime('%Y-%m-%d')+'.sqlite3')
-        if not target.exists():
-            tmp=target.with_suffix('.partial');dest=sqlite3.connect(tmp)
-            try:source.backup(dest);result=dest.execute('PRAGMA integrity_check').fetchone()[0]
-            finally:dest.close()
-            if result!='ok':raise RuntimeError('Database backup integrity check failed.')
-            tmp.replace(target)
-        backup=sqlite3.connect(target);restored=sqlite3.connect(':memory:')
-        try:backup.backup(restored);ok=restored.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
-        finally:backup.close();restored.close()
-        if not ok:raise RuntimeError('Database restore check failed.')
-        return {'ok':True,'detail':'Daily database backup and isolated restore integrity check passed.','at':now()}
+        filename = source.execute('PRAGMA database_list').fetchone()[2]
+        if not filename:
+            return {'ok': False, 'detail': 'Database has no persistent file.'}
+        folder = Path(filename).parent / 'graycliff-backups'
+        folder.mkdir(exist_ok=True)
+        target = folder / 'graycliff-current.sqlite3'
+        staged = target.with_suffix('.partial')
+        try:
+            destination = sqlite3.connect(staged)
+            try:
+                source.backup(destination)
+            finally:
+                destination.close()
+            # Reopen the standalone backup before replacing the last good copy.
+            backup = sqlite3.connect(staged.resolve().as_uri() + '?mode=ro', uri=True)
+            try:
+                if backup.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                    raise RuntimeError('Database backup integrity check failed.')
+            finally:
+                backup.close()
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+        return {'ok': True, 'detail': 'Rolling daily database backup verified and replaced.', 'at': now()}
+
 
 def supersede_delivered_completion(db):
     """A delivered completion replaces earlier unsent progress failures only.
