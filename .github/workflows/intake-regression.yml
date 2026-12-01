@@ -1,0 +1,56 @@
+name: Intake regression checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  intake:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - name: Verify intake and interrupted review recovery
+        run: |
+          python - <<'PY'
+          import sqlite3
+          from unittest.mock import Mock, patch
+          import operations_intake as intake
+          import intake_review as review
+          
+          subject = 'Re: CRQ005000210495 Transport Splicing'
+          body = 'From: Scheduler <scheduler@spectrum.com>\nSubject: ' + subject + '\nWhen: Thursday, December 3, 2026 12:00 AM-6:00 AM.\nWhere: Fairley Rd, Maxton, North Carolina 28364, United States\n'
+          parsed = intake.parse({'subject': subject, 'body': {'contentType': 'text', 'content': body}}, [])
+          assert (parsed['address'], parsed['city'], parsed['market'], parsed['planned_date']) == ('Fairley Rd', 'Maxton', 'Florence', '2026-12-03'), parsed
+          assert not intake.forwarded_crq_appointment('CRQ005000000000', body)
+          assert not intake.forwarded_crq_appointment('Canceled: ' + subject, body)
+          print('Passed: calendar routing, wrong CRQ rejection, cancellation exclusion')
+          
+          key = 'a' * 64
+          other = 'b' * 64
+          payload = dict(action='resolve', role='office', actor='office@example.test', messageKey=key, address='Fairley Rd', city='Maxton', market='Florence', type='CRQ', body='Reviewed source instructions')
+          conn = sqlite3.connect(':memory:')
+          conn.row_factory = sqlite3.Row
+          conn.execute('CREATE TABLE portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
+          conn.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)', (key, 'office', 1, ''))
+          store = Mock()
+          store.list_row_attachments.return_value = [{'name': 'Email-' + key[:20] + '.eml'}]
+          with patch.object(review, 'records', return_value=(1, [{'Message Key': key, 'State': 'Needs review'}])), patch.object(review, 'find_message', return_value={'id': 'email', 'subject': subject}), patch.object(review, 'saved_review_job', return_value='florence:42'), patch.object(review.graph, 'access_token', return_value='mock'), patch.object(review.graph, 'list_attachments', return_value=[]), patch.object(review.graph, 'ensure_mail_folder', return_value='mock-folder'), patch.object(review.graph, 'move_message'), patch.object(intake, 'audit'), patch.object(intake, 'retained_import', return_value=True), patch.object(intake, 'capture_email_files') as capture, patch.object(intake, 'save_message') as save:
+              with intake.message_guard(other):
+                  result = review.handle(store, lambda: conn, payload)
+              assert result['jobKey'] == 'florence:42', result
+              capture.assert_called_once()
+              save.assert_not_called()
+              assert conn.execute('SELECT job_key FROM operations_mail').fetchone()[0] == 'florence:42'
+              try:
+                  review.handle(store, lambda: conn, dict(payload, target='columbia:99'))
+              except ValueError as exc:
+                  assert 'different job' in str(exc), exc
+              else:
+                  raise AssertionError('Conflicting retry target was accepted')
+          print('Passed: different email lock, interrupted review recovery, duplicate prevention, conflicting target rejection')
+          PY
