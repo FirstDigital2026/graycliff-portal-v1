@@ -173,6 +173,47 @@ def forwarded_crq_appointment(subject, body):
     return {}
 
 
+def ticketed_outage_site(subject, body):
+    """Read a direct dispatch or the first forwarded request for this same incident."""
+    incident = formats.incident_id(subject)
+    if not incident:
+        return None
+    blocks = re.split(r'(?im)^[ \t]*From:[ \t]*', body, maxsplit=2)
+    request = blocks[0]
+    command = r'\b(?:send|dispatch|roll)\s+(?:a\s+|your\s+|the\s+)?(?:fiber\s+)?splicer\s+to\s+'
+    stopped = r"\b(?:cancel(?:led|ed)?|disregard|stand\s+down|(?:do\s+not|don['’]t)\s+(?:send|dispatch|roll)|(?:no|not\s+an?)\s+outage|no\s+longer\s+(?:needed|down)|(?:is|was|now)\s+restored)\b"
+    if re.search(stopped, subject + ' ' + request, re.I):
+        return None
+    if not re.search(command, request, re.I):
+        if len(blocks) < 2 or not re.match(r'^(?:\[EXTERNAL\]\s*)?(?:FW|FWD):', subject.strip(), re.I):
+            return None
+        header = re.search(r'(?im)^[ \t]*Subject:[ \t]*([^\r\n]+)', blocks[1])
+        if not header or formats.incident_id(header[1]) != incident:
+            return None
+        request = blocks[1][header.end():]
+    if re.search(stopped, request, re.I) or not re.search(
+        r'\b(?:outage|(?:business\s+|enterprise\s+)?circuit\s+(?:(?:is|still|remains)\s+)?down|no[ -]+light|fiber\s+cut)\b', request, re.I,
+    ):
+        return None
+    cities = graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | set(formats.EXTRA_CITIES)
+    city_names = '|'.join(re.escape(city) for city in sorted(cities, key=lambda city: (-len(city), city)))
+    location = re.compile(r'\b('+formats.STREET+r')(?:\s*,\s*|\s+(?:in\s+)?)('+city_names+r')\b(?=[ \t]*(?:,?[ \t]*(?:SC|NC)\b|[.?!\r\n]|$))', re.I)
+    sites = {}
+    for line in request.splitlines():
+        dispatch = re.search(command, line, re.I)
+        if not dispatch:
+            continue
+        destination = line[dispatch.end():].strip()
+        match = location.match(destination)
+        if not match or len(list(re.finditer(formats.STREET, destination, re.I))) != 1:
+            raise ValueError('Current dispatch instruction has a missing or ambiguous site. Office review required.')
+        address, city = match[1].strip(), match[2].strip().title()
+        sites[(normalized_address(address), city)] = (address, city)
+    if len(sites) > 1:
+        raise ValueError('Current dispatch instruction contains multiple possible sites. Office review is required.')
+    return next(iter(sites.values()), None)
+
+
 def parse(message, attachments):
     subject = str(message.get('subject',''))
     body = graph._plain_text((message.get('body') or {}).get('content',''))
@@ -190,6 +231,9 @@ def parse(message, attachments):
         re.search(r'\b(?:no|low)[ -]+light\b', body, re.I)
         and re.search(r'\b(?:engage|dispatch|roll)\s+(?:a\s+)?splicer\b|\b(?:information|details)\s+for\s+a\s+no[ -]+light\b', body, re.I)
     ):
+        category = 'Outage'
+    ticket_site = ticketed_outage_site(subject, body) if category == 'Standard' and not (ntp or pid or formats.PUSH.search(subject)) else None
+    if ticket_site:
         category = 'Outage'
     crq = category == 'CRQ'
     outage = category == 'Outage'
@@ -241,9 +285,11 @@ def parse(message, attachments):
         appointment['planned_date'] = approval['planned_date']
     if appointment.get('address') and not parsed.address:
         parsed.address=appointment['address'];parsed.city=appointment['city']
-    if outage and subject_site:
+    if ticket_site:
+        parsed.address, parsed.city = ticket_site
+    elif outage and subject_site:
         parsed.address, parsed.city = subject_site[1].strip(), subject_site[2].strip().title()
-    if outage and not subject_site:
+    if outage and not subject_site and not ticket_site:
         # Incident emails frequently have no PID and put the site only in the body.
         # Require a full location with city/state; exclude known signature offices.
         pattern=r'\b(\d{1,6}\s+[A-Za-z0-9 .#\'-]{2,65}?\s(?:RD|ROAD|ST|STREET|AVE|AVENUE|DR|DRIVE|CT|COURT|LN|LANE|HWY|HIGHWAY))\.?\s*(?:NE|NW|SE|SW)?[, ]+([A-Za-z ]{2,30})[, ]+SC\b'
@@ -278,7 +324,7 @@ def parse(message, attachments):
     location_text = subject + ' ' + parsed.city + ' ' + parsed.address
     # A city in the job subject outranks column-layout artifacts in a PDF.
     subject_cities = [c for c in graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | ({'cheraw','sumter','lynchburg'} | set(formats.EXTRA_CITIES)) if re.search(r'\b'+re.escape(c)+r'\b',subject,re.I)]
-    if len(subject_cities)==1 and not ntp_location and not (outage and subject_site) and not calendar_site:
+    if len(subject_cities)==1 and not ntp_location and not (outage and subject_site) and not calendar_site and not ticket_site:
         parsed.city=subject_cities[0].title()
     if not parsed.city:
         cities = graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | ({'cheraw','sumter','orangeburg','barnwell','blair','lynchburg'} | set(formats.EXTRA_CITIES))
