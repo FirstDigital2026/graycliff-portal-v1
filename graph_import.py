@@ -140,7 +140,25 @@ def access_token() -> str:
     return str(token)
 
 
-def list_recent_messages(token: str, *, top: int = 100) -> list[dict[str, Any]]:
+def message_pages(token: str, url: str):
+    """Follow only new continuation URLs for the original message collection."""
+    endpoint = urllib.parse.urlsplit(url)
+    expected = (endpoint.scheme, endpoint.netloc, urllib.parse.unquote(endpoint.path))
+    seen = set()
+    while url:
+        target = urllib.parse.urlsplit(url)
+        current = (target.scheme, target.netloc, urllib.parse.unquote(target.path))
+        if current != expected or url in seen:
+            raise ValueError('Unexpected mailbox review page.')
+        seen.add(url)
+        page = _request('GET', url, token=token)
+        if not isinstance(page, dict) or not isinstance(page.get('value'), list):
+            raise ValueError('Outlook did not return a message page.')
+        yield page['value']
+        url = page.get('@odata.nextLink') or ''
+
+
+def list_recent_messages(token: str, *, top: int = 100, all_pages: bool = False) -> list[dict[str, Any]]:
     user = urllib.parse.quote(mailbox())
     query = urllib.parse.urlencode(
         {
@@ -149,11 +167,10 @@ def list_recent_messages(token: str, *, top: int = 100) -> list[dict[str, Any]]:
             "$select": "id,subject,receivedDateTime,body,bodyPreview,hasAttachments,internetMessageId,isRead,conversationId,from",
         }
     )
-    result = _request(
-        "GET",
-        f"{GRAPH_ROOT}/users/{user}/mailFolders/inbox/messages?{query}",
-        token=token,
-    )
+    url = f"{GRAPH_ROOT}/users/{user}/mailFolders/inbox/messages?{query}"
+    if all_pages:
+        return [message for page in message_pages(token, url) for message in page]
+    result = _request('GET', url, token=token)
     return result.get("value", []) if isinstance(result, dict) else []
 
 
