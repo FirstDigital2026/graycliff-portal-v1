@@ -118,4 +118,60 @@ jobs:
               assert result['jobKey'] == 'florence:42' and 'Attachment follow-up:' in result['message'], result
               assert write.call_args.args[2]['Portal Field Document Review'].startswith('Source file follow-up:')
           print('Passed: pagination, fair retry order, verified attachment fallback, and interrupted reply link recovery')
+          # An interrupted office link can remain in Inbox if the previous folder move failed.
+          from contextlib import ExitStack
+          import os
+          inbox_key = hashlib.sha256(b'inbox-pending').hexdigest()
+          fresh_key = hashlib.sha256(b'fresh-inbox').hexdigest()
+          conn.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)', (inbox_key, 'office', 1, 'PENDING:florence:42'))
+          conn.commit()
+          mail = [{'id': 'pending-id', 'internetMessageId': 'inbox-pending'}, {'id': 'fresh-id', 'internetMessageId': 'fresh-inbox'}]
+          ledger = {'rows': [{'Message Key': older, 'State': 'Needs review', 'Detail': 'Area or job location is missing.'}]}
+          for next_link in ['', page_two.replace('/review/', '/unexpected/'), page_two]:
+              conn.execute('DELETE FROM operations_mail WHERE message_key=?', (fresh_key,))
+              conn.commit()
+              responses = [{'value': [], '@odata.nextLink': next_link}, {'value': [], '@odata.nextLink': next_link}]
+              with ExitStack() as ctx:
+                  def mock(obj, attr, **kwargs):
+                      return ctx.enter_context(patch.object(obj, attr, **kwargs))
+                  ctx.enter_context(patch.dict(os.environ, {'RENDER_SERVICE_ID': 'srv-d9p0jflbedkc73ds5tn0'}))
+                  mock(intake, 'ledger_id', return_value=1)
+                  mock(intake, 'vals', side_effect=lambda sheet, row: row)
+                  mock(intake, 'reconcile_confirmed_import')
+                  mock(intake, 'seed_imported_threads')
+                  mock(intake, 'audit')
+                  mock(intake, 'message_item', return_value={})
+                  mock(intake, 'notify_import_assignment', return_value=None)
+                  mock(intake.urllib.request, 'urlopen')
+                  mock(intake.graph, 'mailbox', return_value='jobs@example.test')
+                  mock(intake.graph, 'access_token', return_value='mock')
+                  mock(intake.graph, 'ensure_mail_folder', side_effect=lambda token, folder: {'Manual Review': 'review'}.get(folder, folder))
+                  mock(intake.graph, 'list_recent_messages', return_value=mail)
+                  request = mock(intake.graph, '_request', side_effect=responses)
+                  attachments = mock(intake.graph, 'list_attachments', return_value=[])
+                  mock(intake.formats, 'enrich_push_parent', return_value=[])
+                  mock(intake.graph, 'move_message')
+                  save = mock(intake, 'save_message', return_value='florence:123')
+                  for name in ('billing_closeout', 'kinetic_finance', 'billing_recaps'):
+                      mock(__import__(name), 'candidate', return_value=False)
+                  mock(__import__('billing_recaps'), 'sync_sheet')
+                  mock(__import__('financial_workflow'), 'monitor')
+                  intake_store = Mock()
+                  intake_store.get_sheet.return_value = ledger
+                  result = intake.run(intake_store, lambda: conn)
+                  assert result['ok'] and result.get('reviewRetryDeferred', 0) == int(bool(next_link)), result
+                  assert request.call_count == (2 if next_link == page_two else 1)
+                  attachments.assert_called_once_with('mock', 'fresh-id', inline_content=False)
+                  save.assert_called_once()
+                  assert save.call_args.args[5] == fresh_key
+                  assert conn.execute('SELECT job_key FROM portal_intake_review WHERE message_key=?', (inbox_key,)).fetchone()[0] == 'PENDING:florence:42'
+          print('Passed: Inbox respects interrupted office claims and continues during invalid or looping review pagination')
+          with patch.object(intake, 'capture_email_files', side_effect=TimeoutError('temporary service timeout')):
+              try:
+                  intake.capture_review_files(store, '', {}, 1, 42, [], key)
+              except TimeoutError:
+                  pass
+              else:
+                  raise AssertionError('Transient attachment timeout was misclassified as a file follow-up')
+          print('Passed: transient attachment timeouts preserve the review state')
           PY

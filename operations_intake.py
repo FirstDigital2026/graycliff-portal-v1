@@ -945,12 +945,18 @@ def run(store, db):
         reconciled=reconcile_terminal_receipts(store,db,sid,ledger)
         holds={str(v.get('Message Key')):v for row in ledger.get('rows',[]) if (v:=vals(ledger,row)).get('State')=='Needs review' and str(v.get('Message Key')) not in reconciled and str(v.get('Detail','')).startswith(('Incident email contains multiple possible sites.', 'NTP completion date is missing.', 'Email format needs review: no reliable PID, NTP, CRQ or outage subject.', 'Area or job location is missing.'))}
         retry_keys = set()
-        if holds:
+        if holds or messages:
             with db() as connection:
                 connection.execute('CREATE TABLE IF NOT EXISTS portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
-                claimed = {row[0] for row in connection.execute('SELECT message_key FROM portal_intake_review')}
+                claimed = {row[0] for row in connection.execute('SELECT message_key FROM portal_intake_review')} if holds else set()
+        if holds:
+            try:
+                candidates = retry_candidates(token, review, holds, claimed)
+            except Exception:
+                stats['reviewRetryDeferred'] = 1
+                candidates = []
             retry_messages = []
-            for held_key, message_id in retry_candidates(token, review, holds, claimed):
+            for held_key, message_id in candidates:
                 try:
                     retry_messages.append(graph.get_message_details(token, message_id))
                 except Exception:
@@ -966,10 +972,6 @@ def run(store, db):
             try:
                 if key in reconciled:
                     continue
-                if key in retry_keys:
-                    with db() as connection:
-                        if connection.execute('SELECT 1 FROM portal_intake_review WHERE message_key=?', (key,)).fetchone():
-                            continue
                 receipt=terminal_receipt(db,key)
                 if receipt:
                     audit(store,sid,key,**receipt)
@@ -977,12 +979,16 @@ def run(store, db):
                 with db() as connection:
                     connection.execute('CREATE TABLE IF NOT EXISTS operations_mail (message_key TEXT PRIMARY KEY, job_key TEXT, state TEXT)')
                     prior = connection.execute('SELECT * FROM operations_mail WHERE message_key=?',(key,)).fetchone()
+                    claimed_for_review = connection.execute('SELECT 1 FROM portal_intake_review WHERE message_key=?', (key,)).fetchone()
                 phase='recording receipt'
                 private_commercial=False
                 try:
                     if prior and prior['state']=='Imported' and retained_import(store,key,prior['job_key']):
                         audit(store,sid,key,State='Imported',Detail='Existing job and retained original email verified; duplicate review entry reconciled.',**{'Job Key':prior['job_key']})
                         graph.move_message(token,message['id'],imported)
+                        continue
+                    # An interrupted office save can still be in Inbox if a mailbox move failed.
+                    if claimed_for_review:
                         continue
                     phase='reading documents'
                     # Graph's hasAttachments flag is false for messages containing only inline pictures.
