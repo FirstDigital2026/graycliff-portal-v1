@@ -174,4 +174,33 @@ jobs:
               else:
                   raise AssertionError('Transient attachment timeout was misclassified as a file follow-up')
           print('Passed: transient attachment timeouts preserve the review state')
+          incident_subject = 'FW: [EXTERNAL] FW: INC005002949153 | ECT-96324670'
+          request = 'Would you please send a splicer to 617 W Lucas St in Florence? There’s a business circuit down and I’ve been asked to engage a splicer.'
+          forwarded = ('<p>3998 Claussen Road, Florence, SC</p><p>From: Coordinator &lt;coordinator@spectrum.com&gt;</p>'
+                       '<p>Sent: Tuesday, December 1, 2026</p><p>Subject: ' + incident_subject + '</p><p>' + request + '</p>'
+                       '<p>3235 S Cashua Dr, Florence, SC 29501</p><p>From: Older message</p>'
+                       '<p>Subject: ' + incident_subject + '</p><p>Location: 65 S Keller Rd, Orlando, FL</p>')
+          def ticketed_parse(subject, body):
+              return intake.parse({'subject': subject, 'body': {'content': body}}, [])
+          outage = ticketed_parse(incident_subject, forwarded)
+          assert (outage['address'], outage['city'], outage['market'], outage['type'], outage['incident_id']) == ('617 W Lucas St', 'Florence', 'Florence', 'Outage', 'INC005002949153'), outage
+          direct = ticketed_parse('INC005002949154', 'Business circuit is down. Please dispatch a splicer to 19 Example Rd, Columbia, SC.')
+          assert (direct['address'], direct['market'], direct['type']) == ('19 Example Rd', 'Columbia', 'Outage'), direct
+          for rejected_subject, rejected_body in [
+              ('Re: '+incident_subject, forwarded),
+              (incident_subject, forwarded.replace('Subject: '+incident_subject, 'Subject: INC005002949999', 1)),
+              (incident_subject, '<p>Stand down. The circuit is restored.</p>'+forwarded),
+              (incident_subject, 'Please send a splicer to 617 W Lucas St in Florence? The circuit is no longer down.'),
+              (incident_subject, request.replace('in Florence?', 'in Florence and 19 Example Rd in Columbia?')),
+              (incident_subject, request + '\nPlease send a splicer to 19 Example Rd in Columbia.'),
+              (incident_subject, 'Business circuit down. Please send a splicer to 19 Example Rd, Florence, AL.'),
+              (incident_subject, 'Please let us know when you can visit 617 W Lucas St, Florence, SC.'),
+          ]:
+              try:
+                  ticketed_parse(rejected_subject, rejected_body)
+              except ValueError as exc:
+                  assert 'review' in str(exc).lower(), exc
+              else:
+                  raise AssertionError('Ambiguous or inactive incident dispatched: '+rejected_body)
+          print('Passed: direct and forwarded ticketed outage dispatch, address precedence, and ambiguous or inactive ticket rejection')
           PY
