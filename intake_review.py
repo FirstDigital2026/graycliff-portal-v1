@@ -20,11 +20,12 @@ def records(store):
     sheet = store.get_sheet(sid, force=True)
     return sid, [intake.vals(sheet, row) for row in sheet.get('rows', [])]
 
-def find_message(token, key):
+def find_message(token, key, include_inbox=False):
     # Resolve by stable source hash, never by a browser-supplied mailbox or Graph ID.
     user = urllib.parse.quote(graph.mailbox(), safe='')
-    for name in ('Manual Review', 'Import Failed'):
-        folder = graph.find_mail_folder_id(token, name)
+    folders = ('Manual Review', 'Import Failed', 'inbox') if include_inbox else ('Manual Review', 'Import Failed')
+    for name in folders:
+        folder = 'inbox' if name == 'inbox' else graph.find_mail_folder_id(token, name)
         if not folder:
             continue
         url = graph.GRAPH_ROOT+'/users/'+user+'/mailFolders/'+urllib.parse.quote(folder,safe='')+'/messages?$top=100&$select=id,internetMessageId'
@@ -53,16 +54,18 @@ def reviewed_item(payload, message):
     return item
 
 def handle(store, db, payload):
-    # The automatic retry also moves source mail and writes this ledger. Do not
-    # let a stale retry overwrite a dismissal or race a reviewer saving a job.
     if payload.get('action') not in ('resolve', 'dismiss'):
         return _handle(store, db, payload)
-    if not intake.GUARD.acquire(timeout=20):
-        raise ValueError('The mailbox is finishing an automatic check. Refresh the queue and retry your review.')
+    key = str(payload.get('messageKey', ''))
+    if not re.fullmatch(r'[a-f0-9]{64}', key):
+        return _handle(store, db, payload)
+    guard = intake.message_guard(key)
+    if not guard.acquire(timeout=4):
+        raise ValueError('This email is currently being saved. Check the queue for its result before trying again.')
     try:
         return _handle(store, db, payload)
     finally:
-        intake.GUARD.release()
+        guard.release()
 
 
 def _handle(store, db, payload):
@@ -93,7 +96,7 @@ def _handle(store, db, payload):
             if c.execute('SELECT 1 FROM portal_intake_review WHERE message_key=?', (key,)).fetchone():
                 raise ValueError('A review save has already started for this email. Check its job before marking it no job needed.')
     token = graph.access_token()
-    message = find_message(token,key)
+    message = find_message(token, key, include_inbox=row.get('State') == 'Received')
     if action == 'dismiss':
         destination = graph.ensure_mail_folder(token, 'Reviewed - No job')
         with db() as c:
@@ -123,6 +126,7 @@ def _handle(store, db, payload):
         raise ValueError('Unknown review action.')
     item = reviewed_item(payload,message)
     expected = str(payload.get('target',''))
+    item['_review_target'] = expected
     found = intake.locate(store,item,intake.thread_match(store,message))
     if expected:
         if not found or found[0].lower()+':'+str(found[2]['id']) != expected:
@@ -145,7 +149,7 @@ def _handle(store, db, payload):
         raise ValueError('Source job changed while saving. Office review required.')
     area,rid = jobkey.split(':')
     attachments = store.list_row_attachments(intake.AREA[area.title()],int(rid))
-    if not any(a.get('name','').lower().endswith('.eml') for a in attachments):
+    if not any(a.get('name') == 'Email-'+key[:20]+'.eml' for a in attachments):
         raise ValueError('Original email retention could not be confirmed. Review the saved job before retrying.')
     detail = 'Reviewed in portal by '+str(payload['actor'])[:200]+'. Source email and work files retained.'
     if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
