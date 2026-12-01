@@ -27,6 +27,13 @@ AREA = {'Florence': 2515846899388292, 'Columbia': 8067039099834244}
 SEARCH_SHEETS = {**AREA, 'History':3889686678294404}
 LEDGER = 'Graycliff Email Intake'
 GUARD = threading.Lock()
+JOB_WRITE_GUARD = threading.Lock()
+MESSAGE_GUARDS = tuple(threading.Lock() for _ in range(256))
+
+
+def message_guard(key):
+    # Bound memory while serializing operations on the same source email.
+    return MESSAGE_GUARDS[int(key[:2], 16)]
 EXTRA = ['Portal Project ID', 'Portal Work Order', 'Portal NTP Due Date',
          'Portal Intake Key', 'Portal Job Type', 'Portal Incident ID',
          'Portal Claimed By', 'Assigned Technician', 'Portal Assigned At',
@@ -146,6 +153,15 @@ def parse(message, attachments):
         pid = re.search(r'^(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)*["\s]*(\d{7,12})n?\s+\d+\s',subject,re.I)
     approval = formats.current_crq(message, body)
     category = approval.get('type') or category_for_message(subject, body)
+    subject_site = re.search(
+        r'\b('+formats.STREET+r'(?:[ \t]+(?:unit|apt|suite)[ \t]+[\w -]{1,20})?)[ \t]*,[ \t]*([A-Za-z][A-Za-z .\x27-]{1,32}?)[ \t]*,?[ \t]+(SC|NC)[ \t]*,?[ \t]+\d{5}\b',
+        subject, re.I,
+    )
+    if category == 'Standard' and subject_site and (
+        re.search(r'\b(?:no|low)[ -]+light\b', body, re.I)
+        and re.search(r'\b(?:engage|dispatch|roll)\s+(?:a\s+)?splicer\b|\b(?:information|details)\s+for\s+a\s+no[ -]+light\b', body, re.I)
+    ):
+        category = 'Outage'
     crq = category == 'CRQ'
     outage = category == 'Outage'
     if not ntp and not pid and not crq and not outage and not formats.PUSH.search(subject):
@@ -191,7 +207,9 @@ def parse(message, attachments):
     if approval.get('planned_date'): appointment['planned_date'] = approval['planned_date']
     if appointment.get('address') and not parsed.address:
         parsed.address=appointment['address'];parsed.city=appointment['city']
-    if outage:
+    if outage and subject_site:
+        parsed.address, parsed.city = subject_site[1].strip(), subject_site[2].strip().title()
+    if outage and not subject_site:
         # Incident emails frequently have no PID and put the site only in the body.
         # Require a full location with city/state; exclude known signature offices.
         pattern=r'\b(\d{1,6}\s+[A-Za-z0-9 .#\'-]{2,65}?\s(?:RD|ROAD|ST|STREET|AVE|AVENUE|DR|DRIVE|CT|COURT|LN|LANE|HWY|HIGHWAY))\.?\s*(?:NE|NW|SE|SW)?[, ]+([A-Za-z ]{2,30})[, ]+SC\b'
@@ -226,7 +244,7 @@ def parse(message, attachments):
     location_text = subject + ' ' + parsed.city + ' ' + parsed.address
     # A city in the job subject outranks column-layout artifacts in a PDF.
     subject_cities = [c for c in graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | ({'cheraw','sumter','lynchburg'} | set(formats.EXTRA_CITIES)) if re.search(r'\b'+re.escape(c)+r'\b',subject,re.I)]
-    if len(subject_cities)==1 and not ntp_location:
+    if len(subject_cities)==1 and not ntp_location and not (outage and subject_site):
         parsed.city=subject_cities[0].title()
     if not parsed.city:
         cities = graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | ({'cheraw','sumter','orangeburg','barnwell','blair','lynchburg'} | set(formats.EXTRA_CITIES))
@@ -240,6 +258,8 @@ def parse(message, attachments):
         or re.match(r'^NC\b', parsed.state_zip, re.I)
     ):
         parsed.market = 'Florence'
+    if outage and subject_site and subject_site[3].upper() == 'NC' and parsed.city.lower() == 'gibson':
+        parsed.market = 'Florence' if parsed.city.lower() == 'gibson' and re.search(r'\bDL-FLORENCE-CONSTRUCTION@charter\.com\b', body, re.I) else ''
     if parsed.city.lower() in {'cheraw','lynchburg'}:
         parsed.market = 'Florence'
     if parsed.city.lower() in {'orangeburg','barnwell','blair','summerton','edgefield'}:
@@ -430,6 +450,35 @@ def message_item(store, message, attachments):
     return item
 
 def save_message(store, token, message, item, attachments, key, state, db=None):
+    with JOB_WRITE_GUARD:
+        market, sid, row, jobtype, closed = save_job_row(store, message, item, key, state, db)
+    capture_email_files(store,token,message,sid,row['id'],attachments,key)
+    if jobtype=='Project' and market!='History' and not closed:
+        try:
+            from mail_automation import bridge
+            bridge(store,'POST','/fdgc/v1/project-provision',{'jobKey':market.lower()+':'+str(row['id'])})
+        except Exception:
+            ensure_columns(store,sid,['Portal Project Setup Review'])
+            write(store,sid,{'Portal Project Setup Review':'Project sheet/form setup needs office review; open Office project setup to retry.'},row['id'])
+    if market!='History':
+        # Nonfinancial details and safe field documents are separate from the
+        # retained original NTP/email. A document problem must not suppress dispatch.
+        try:
+            from field_documents import sync_row
+            sync_row(store,sid,row['id'])
+            write(store,sid,{'Portal Field Document Review':''},row['id'])
+        except Exception:
+            write(store,sid,{'Portal Field Document Review':'Field-document extraction needs office review. Original source files remain office-only.'},row['id'])
+    # The operational sheets intentionally use comments to mark work complete.
+    # Preserve that existing workflow: an incoming email is source material,
+    # not a field completion comment. Its full body and images are in the .eml
+    # and extracted attachments above, with its receipt in the intake ledger.
+    if db is not None:
+        import intake_receipt
+        state['acknowledgment']=intake_receipt.finish(store,db,token,market.lower()+':'+str(row['id']),key)
+    return market.lower()+':'+str(row['id'])
+
+def save_job_row(store, message, item, key, state, db):
     state.pop("acknowledgment",None)
     linked = thread_match(store,message)
     found = locate(store,item,linked)
@@ -445,6 +494,10 @@ def save_message(store, token, message, item, attachments, key, state, db=None):
         if item['wo'] and old.get('Portal Work Order') and item['wo']!=str(old['Portal Work Order']):
             raise ValueError('Reply work order differs from this chain’s job. Office review required.')
         found=linked
+    if '_review_target' in item:
+        actual = found[0].lower()+':'+str(found[2]['id']) if found else ''
+        if actual != item['_review_target']:
+            raise ValueError('A matching job changed while you were reviewing. Refresh and select the matching job before saving.')
     if found:
         market,sid,row,old = found
     else:
@@ -513,31 +566,7 @@ def save_message(store, token, message, item, attachments, key, state, db=None):
     else:
         write(store,sid,values,row['id'])
         state['updated'] += 1
-    capture_email_files(store,token,message,sid,row['id'],attachments,key)
-    if jobtype=='Project' and market!='History' and not closed:
-        try:
-            from mail_automation import bridge
-            bridge(store,'POST','/fdgc/v1/project-provision',{'jobKey':market.lower()+':'+str(row['id'])})
-        except Exception:
-            ensure_columns(store,sid,['Portal Project Setup Review'])
-            write(store,sid,{'Portal Project Setup Review':'Project sheet/form setup needs office review; open Office project setup to retry.'},row['id'])
-    if market!='History':
-        # Nonfinancial details and safe field documents are separate from the
-        # retained original NTP/email. A document problem must not suppress dispatch.
-        try:
-            from field_documents import sync_row
-            sync_row(store,sid,row['id'])
-            write(store,sid,{'Portal Field Document Review':''},row['id'])
-        except Exception:
-            write(store,sid,{'Portal Field Document Review':'Field-document extraction needs office review. Original source files remain office-only.'},row['id'])
-    # The operational sheets intentionally use comments to mark work complete.
-    # Preserve that existing workflow: an incoming email is source material,
-    # not a field completion comment. Its full body and images are in the .eml
-    # and extracted attachments above, with its receipt in the intake ledger.
-    if db is not None:
-        import intake_receipt
-        state['acknowledgment']=intake_receipt.finish(store,db,token,market.lower()+':'+str(row['id']),key)
-    return market.lower()+':'+str(row['id'])
+    return market, sid, row, jobtype, closed
 
 # Verified signature logos, company banners and social icons. Do not infer from
 # generic imageNNN names, inline/CID disposition, dimensions or image file size.
@@ -844,109 +873,119 @@ def run(store, db):
                 retry_keys.add(held_key)
         for message in reversed(messages):
             key = hashlib.sha256(str(message.get('internetMessageId') or message['id']).encode()).hexdigest()
-            if key in reconciled:
+            guard = message_guard(key)
+            if not guard.acquire(blocking=False):
                 continue
-            receipt=terminal_receipt(db,key)
-            if receipt:
-                audit(store,sid,key,**receipt)
-                continue
-            with db() as connection:
-                connection.execute('CREATE TABLE IF NOT EXISTS operations_mail (message_key TEXT PRIMARY KEY, job_key TEXT, state TEXT)')
-                prior = connection.execute('SELECT * FROM operations_mail WHERE message_key=?',(key,)).fetchone()
-            phase='recording receipt'
-            private_commercial=False
             try:
-                if prior and prior['state']=='Imported' and retained_import(store,key,prior['job_key']):
-                    audit(store,sid,key,State='Imported',Detail='Existing job and retained original email verified; duplicate review entry reconciled.',**{'Job Key':prior['job_key']})
-                    graph.move_message(token,message['id'],imported)
+                if key in reconciled:
                     continue
-                phase='reading documents'
-                # Graph's hasAttachments flag is false for messages containing only inline pictures.
-                attachments = graph.list_attachments(token,message['id'],inline_content=False)
-                attachments = formats.enrich_push_parent(token,message,attachments)
-                from billing_closeout import candidate as is_issued_bill, ingest as close_issued_bill
-                from financial_workflow import record as workflow_record
-                if is_issued_bill(message,attachments):
-                    private_commercial=True
-                    try:
-                        message=graph.get_message_details(token,message['id'])
-                        issued=close_issued_bill(store,db,message,attachments,key,token)
-                        graph.move_message(token,message['id'],imported if issued['state']=='Completed' else review)
-                        stats['billingCloseouts']=stats.get('billingCloseouts',0)+1
-                    except Exception as exc:
-                        workflow_record(db,key,'Issued billing','Needs attention',str(exc)[:350] if isinstance(exc,ValueError) else 'Billing closeout could not be confirmed. Original retained; check the job before retrying.',message.get('subject',''),message.get('receivedDateTime',''))
-                        stats['failed']+=1
-                        graph.move_message(token,message['id'],review)
-                    continue
-                from kinetic_finance import candidate as is_commercial, ingest as ingest_commercial
-                if is_commercial(message,attachments):
-                    private_commercial=True
-                    phase='saving private commercial evidence'
-                    result=ingest_commercial(db,message,attachments,key,token)
-                    receipt=terminal_receipt(db,key)
-                    if receipt:
-                        audit(store,sid,key,Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime',''),**receipt})
-                    stats['commercial']=stats.get('commercial',0)+1
-                    # Commercial sources never become operational job files or
-                    # shared intake attachments. Failed/review copies stay put.
-                    continue
-                audit(store,sid,key,Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime',''),'State':'Received','Detail':'Processing email and documents.'})
-                from billing_recaps import candidate as is_recap, ingest as ingest_recap
-                if is_recap(message,attachments):
-                    workflow_record(db,key,'Billing recap','Processing','Comparing billing recap.',message.get('subject',''),message.get('receivedDateTime',''))
-                    phase='reconciling billing recap'
-                    recap=ingest_recap(store,db,message,attachments,key,token,sid)
-                    workflow_record(db,key,'Billing recap','Needs attention' if recap['state']=='Needs review' else 'Completed',recap['detail'])
-                    audit(store,sid,key,State=recap['state'],Detail=recap['detail'])
-                    graph.move_message(token,message['id'],review if recap['state']=='Needs review' else imported)
-                    stats['recaps']=stats.get('recaps',0)+1
-                    continue
-                item = message_item(store,message,attachments)
-                phase='saving job and source files'
                 if key in retry_keys:
-                    # Serialize with a portal reviewer and leave the claim in
-                    # place if a network failure makes the save uncertain.
                     with db() as connection:
-                        try:
-                            connection.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)',(key,'Automatic intake reconciliation',datetime.now(timezone.utc).timestamp(),''))
-                        except sqlite3.IntegrityError:
+                        if connection.execute('SELECT 1 FROM portal_intake_review WHERE message_key=?', (key,)).fetchone():
                             continue
-                # Recovery retains source files and status without sending a
-                # late receipt acknowledgment to the original customer thread.
-                jobkey = save_message(store,token,message,item,attachments,key,stats,db=None if key in retry_keys else db)
-                phase='confirming import'
-                phone=notify_import_assignment(store,jobkey,key)
-                detail='Job and original email saved; existing field status preserved.'
-                if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
-                if phone:detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
-                audit(store,sid,key,State='Imported',Detail=detail,**{'Job Key':jobkey})
+                receipt=terminal_receipt(db,key)
+                if receipt:
+                    audit(store,sid,key,**receipt)
+                    continue
                 with db() as connection:
-                    connection.execute('INSERT OR REPLACE INTO operations_mail VALUES (?,?,?)',(key,jobkey,'Imported'))
+                    connection.execute('CREATE TABLE IF NOT EXISTS operations_mail (message_key TEXT PRIMARY KEY, job_key TEXT, state TEXT)')
+                    prior = connection.execute('SELECT * FROM operations_mail WHERE message_key=?',(key,)).fetchone()
+                phase='recording receipt'
+                private_commercial=False
+                try:
+                    if prior and prior['state']=='Imported' and retained_import(store,key,prior['job_key']):
+                        audit(store,sid,key,State='Imported',Detail='Existing job and retained original email verified; duplicate review entry reconciled.',**{'Job Key':prior['job_key']})
+                        graph.move_message(token,message['id'],imported)
+                        continue
+                    phase='reading documents'
+                    # Graph's hasAttachments flag is false for messages containing only inline pictures.
+                    attachments = graph.list_attachments(token,message['id'],inline_content=False)
+                    attachments = formats.enrich_push_parent(token,message,attachments)
+                    from billing_closeout import candidate as is_issued_bill, ingest as close_issued_bill
+                    from financial_workflow import record as workflow_record
+                    if is_issued_bill(message,attachments):
+                        private_commercial=True
+                        try:
+                            message=graph.get_message_details(token,message['id'])
+                            issued=close_issued_bill(store,db,message,attachments,key,token)
+                            graph.move_message(token,message['id'],imported if issued['state']=='Completed' else review)
+                            stats['billingCloseouts']=stats.get('billingCloseouts',0)+1
+                        except Exception as exc:
+                            workflow_record(db,key,'Issued billing','Needs attention',str(exc)[:350] if isinstance(exc,ValueError) else 'Billing closeout could not be confirmed. Original retained; check the job before retrying.',message.get('subject',''),message.get('receivedDateTime',''))
+                            stats['failed']+=1
+                            graph.move_message(token,message['id'],review)
+                        continue
+                    from kinetic_finance import candidate as is_commercial, ingest as ingest_commercial
+                    if is_commercial(message,attachments):
+                        private_commercial=True
+                        phase='saving private commercial evidence'
+                        result=ingest_commercial(db,message,attachments,key,token)
+                        receipt=terminal_receipt(db,key)
+                        if receipt:
+                            audit(store,sid,key,Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime',''),**receipt})
+                        stats['commercial']=stats.get('commercial',0)+1
+                        # Commercial sources never become operational job files or
+                        # shared intake attachments. Failed/review copies stay put.
+                        continue
+                    audit(store,sid,key,Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime',''),'State':'Received','Detail':'Processing email and documents.'})
+                    from billing_recaps import candidate as is_recap, ingest as ingest_recap
+                    if is_recap(message,attachments):
+                        workflow_record(db,key,'Billing recap','Processing','Comparing billing recap.',message.get('subject',''),message.get('receivedDateTime',''))
+                        phase='reconciling billing recap'
+                        recap=ingest_recap(store,db,message,attachments,key,token,sid)
+                        workflow_record(db,key,'Billing recap','Needs attention' if recap['state']=='Needs review' else 'Completed',recap['detail'])
+                        audit(store,sid,key,State=recap['state'],Detail=recap['detail'])
+                        graph.move_message(token,message['id'],review if recap['state']=='Needs review' else imported)
+                        stats['recaps']=stats.get('recaps',0)+1
+                        continue
+                    item = message_item(store,message,attachments)
+                    phase='saving job and source files'
                     if key in retry_keys:
-                        connection.execute('UPDATE portal_intake_review SET job_key=? WHERE message_key=?',(jobkey,key))
-                graph.move_message(token,message['id'],imported)
-            except ValueError as exc:
-                if phase=='reconciling billing recap':workflow_record(db,key,'Billing recap','Needs attention',str(exc)[:350])
-                if private_commercial:
-                    workflow_record(db,key,'Financial document','Needs attention','Private document intake needs attention; check retained source and mailbox.',message.get('subject',''),message.get('receivedDateTime',''))
-                    stats['failed']+=1
-                    continue
-                audit(store,sid,key,State='Needs review',Detail=str(exc))
-                graph.move_message(token,message['id'],review)
-                stats['ignored'] += 1
-            except Exception as exc:
-                if phase=='reconciling billing recap':workflow_record(db,key,'Billing recap','Needs attention','Recap comparison did not finish. Check its retained intake receipt.')
-                if private_commercial:
-                    workflow_record(db,key,'Financial document','Needs attention','Private document intake could not finish; check retained source and mailbox.',message.get('subject',''),message.get('receivedDateTime',''))
-                    stats['failed']+=1
-                    continue
-                # Do not record provider payloads, credentials or private HTTP data.
-                diagnostic=type(exc).__name__
-                if diagnostic=='SmartsheetError':
-                    diagnostic+=': '+str(exc)[:700]
-                audit(store,sid,key,Subject=message.get('subject',''),State='Import failed',Detail=f'Failed while {phase}. {diagnostic}. Check any partially saved job before retrying.',**{'Received At':message.get('receivedDateTime','')})
-                graph.move_message(token,message['id'],failed)
-                stats['failed'] += 1
+                        # Serialize with a portal reviewer and leave the claim in
+                        # place if a network failure makes the save uncertain.
+                        with db() as connection:
+                            try:
+                                connection.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)',(key,'Automatic intake reconciliation',datetime.now(timezone.utc).timestamp(),''))
+                            except sqlite3.IntegrityError:
+                                continue
+                    # Recovery retains source files and status without sending a
+                    # late receipt acknowledgment to the original customer thread.
+                    jobkey = save_message(store,token,message,item,attachments,key,stats,db=None if key in retry_keys else db)
+                    phase='confirming import'
+                    phone=notify_import_assignment(store,jobkey,key)
+                    detail='Job and original email saved; existing field status preserved.'
+                    if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
+                    if phone:detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
+                    audit(store,sid,key,State='Imported',Detail=detail,**{'Job Key':jobkey})
+                    with db() as connection:
+                        connection.execute('INSERT OR REPLACE INTO operations_mail VALUES (?,?,?)',(key,jobkey,'Imported'))
+                        if key in retry_keys:
+                            connection.execute('UPDATE portal_intake_review SET job_key=? WHERE message_key=?',(jobkey,key))
+                    graph.move_message(token,message['id'],imported)
+                except ValueError as exc:
+                    if phase=='reconciling billing recap':workflow_record(db,key,'Billing recap','Needs attention',str(exc)[:350])
+                    if private_commercial:
+                        workflow_record(db,key,'Financial document','Needs attention','Private document intake needs attention; check retained source and mailbox.',message.get('subject',''),message.get('receivedDateTime',''))
+                        stats['failed']+=1
+                        continue
+                    audit(store,sid,key,State='Needs review',Detail=str(exc))
+                    graph.move_message(token,message['id'],review)
+                    stats['ignored'] += 1
+                except Exception as exc:
+                    if phase=='reconciling billing recap':workflow_record(db,key,'Billing recap','Needs attention','Recap comparison did not finish. Check its retained intake receipt.')
+                    if private_commercial:
+                        workflow_record(db,key,'Financial document','Needs attention','Private document intake could not finish; check retained source and mailbox.',message.get('subject',''),message.get('receivedDateTime',''))
+                        stats['failed']+=1
+                        continue
+                    # Do not record provider payloads, credentials or private HTTP data.
+                    diagnostic=type(exc).__name__
+                    if diagnostic=='SmartsheetError':
+                        diagnostic+=': '+str(exc)[:700]
+                    audit(store,sid,key,Subject=message.get('subject',''),State='Import failed',Detail=f'Failed while {phase}. {diagnostic}. Check any partially saved job before retrying.',**{'Received At':message.get('receivedDateTime','')})
+                    graph.move_message(token,message['id'],failed)
+                    stats['failed'] += 1
+            finally:
+                guard.release()
         # Refresh comparisons after new sends, even on an otherwise empty inbox.
         from billing_recaps import sync_sheet as sync_recap_sheet
         sync_recap_sheet(store,db)
