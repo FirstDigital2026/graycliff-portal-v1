@@ -482,9 +482,9 @@ def message_item(store, message, attachments):
     item['email_deadline'] = email_deadlines.completion_deadline(message, item['body'])
     return item
 
-def save_message(store, token, message, item, attachments, key, state, db=None):
+def save_message(store, token, message, item, attachments, key, state, db=None, retry_db=None):
     with JOB_WRITE_GUARD:
-        market, sid, row, jobtype, closed = save_job_row(store, message, item, key, state, db)
+        market, sid, row, jobtype, closed = save_job_row(store, message, item, key, state, db, retry_db)
     capture_email_files(store,token,message,sid,row['id'],attachments,key)
     if jobtype=='Project' and market!='History' and not closed:
         try:
@@ -511,7 +511,7 @@ def save_message(store, token, message, item, attachments, key, state, db=None):
         state['acknowledgment']=intake_receipt.finish(store,db,token,market.lower()+':'+str(row['id']),key)
     return market.lower()+':'+str(row['id'])
 
-def save_job_row(store, message, item, key, state, db):
+def save_job_row(store, message, item, key, state, db, retry_db=None):
     state.pop("acknowledgment",None)
     linked = thread_match(store,message)
     found = locate(store,item,linked)
@@ -541,6 +541,13 @@ def save_job_row(store, message, item, key, state, db):
             raise ValueError('Incident thread includes a resolution. Review before opening another active outage.')
         sid = AREA[market]
         row,old = None,{}
+    if retry_db is not None:
+        # Only claim after job and routing validation. A rejected email can
+        # be retried after the parser or supported locations are updated.
+        with retry_db() as connection:
+            connection.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)', (
+                key, 'Automatic intake reconciliation', datetime.now(timezone.utc).timestamp(), '',
+            ))
     ensure_columns(store,sid,EXTRA)
     values = {'Portal Project ID':item['pid'] or old.get('Portal Project ID',''),
               'Portal Work Order':item['wo'] or old.get('Portal Work Order','')}
@@ -973,17 +980,11 @@ def run(store, db):
                         continue
                     item = message_item(store,message,attachments)
                     phase='saving job and source files'
+                    # Do not send late acknowledgments for recovered holds.
                     if key in retry_keys:
-                        # Serialize with a portal reviewer and leave the claim in
-                        # place if a network failure makes the save uncertain.
-                        with db() as connection:
-                            try:
-                                connection.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)',(key,'Automatic intake reconciliation',datetime.now(timezone.utc).timestamp(),''))
-                            except sqlite3.IntegrityError:
-                                continue
-                    # Recovery retains source files and status without sending a
-                    # late receipt acknowledgment to the original customer thread.
-                    jobkey = save_message(store,token,message,item,attachments,key,stats,db=None if key in retry_keys else db)
+                        jobkey = save_message(store, token, message, item, attachments, key, stats, retry_db=db)
+                    else:
+                        jobkey = save_message(store, token, message, item, attachments, key, stats, db=db)
                     phase='confirming import'
                     phone=notify_import_assignment(store,jobkey,key)
                     detail='Job and original email saved; existing field status preserved.'
