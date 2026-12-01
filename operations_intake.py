@@ -144,6 +144,34 @@ def forwarded_work_order_site(body, attachments, work_order):
     return next(iter(sites.values()), None)
 
 
+def forwarded_crq_appointment(subject, body):
+    """Read the first calendar block explicitly tied to this CRQ."""
+    crq = formats.crq_id(subject)
+    if not crq:
+        return {}
+    blocks = re.finditer(
+        r'(?im)^[ \t]*Subject:[ \t]*([^\r\n]+)\r?\n(?:[ \t]*\r?\n)*'
+        r'[ \t]*When:[ \t]*([^\r\n]+)\r?\n(?:[ \t]*\r?\n)*'
+        r'[ \t]*Where:[ \t]*([^\r\n]+)', body,
+    )
+    for block in blocks:
+        if formats.crq_id(block[1]) != crq:
+            continue
+        if re.search(r'\b(?:cancelled|canceled|declined|tentative)\b', subject+' '+block[1], re.I):
+            return {}
+        location = re.fullmatch(
+            r"([\w .#'/-]{2,80}\s+(?:Rd|Road|St|Street|Dr|Drive|Ave|Avenue|Ln|Lane|Hwy|Highway|Blvd|Boulevard|Ct|Court|Way|Pkwy|Parkway|Cir|Circle))"
+            r"\s*,\s*([A-Za-z .'-]{2,35})\s*,\s*(SC|NC|South Carolina|North Carolina)"
+            r"(?:\s+\d{5}(?:-\d{4})?)?(?:\s*,\s*United States)?[.]?", block[3].strip(), re.I,
+        )
+        details = formats.appointment('When: '+block[2])
+        if location and details.get('planned_date'):
+            state = 'NC' if location[3].lower() in ('nc', 'north carolina') else 'SC'
+            return dict(details, address=location[1].strip(), city=location[2].strip().title(), state=state)
+        return {}
+    return {}
+
+
 def parse(message, attachments):
     subject = str(message.get('subject',''))
     body = graph._plain_text((message.get('body') or {}).get('content',''))
@@ -204,7 +232,12 @@ def parse(message, attachments):
     if address and not parsed.address:
         parsed.address = address.group(1).strip()
     appointment = formats.appointment(body) if crq else {}
-    if approval.get('planned_date'): appointment['planned_date'] = approval['planned_date']
+    calendar_site = forwarded_crq_appointment(subject, body) if crq and not parsed.address and not appointment.get('address') else {}
+    if calendar_site:
+        appointment = calendar_site
+        parsed.state_zip = calendar_site['state']
+    elif approval.get('planned_date'):
+        appointment['planned_date'] = approval['planned_date']
     if appointment.get('address') and not parsed.address:
         parsed.address=appointment['address'];parsed.city=appointment['city']
     if outage and subject_site:
@@ -244,7 +277,7 @@ def parse(message, attachments):
     location_text = subject + ' ' + parsed.city + ' ' + parsed.address
     # A city in the job subject outranks column-layout artifacts in a PDF.
     subject_cities = [c for c in graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | ({'cheraw','sumter','lynchburg'} | set(formats.EXTRA_CITIES)) if re.search(r'\b'+re.escape(c)+r'\b',subject,re.I)]
-    if len(subject_cities)==1 and not ntp_location and not (outage and subject_site):
+    if len(subject_cities)==1 and not ntp_location and not (outage and subject_site) and not calendar_site:
         parsed.city=subject_cities[0].title()
     if not parsed.city:
         cities = graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | ({'cheraw','sumter','orangeburg','barnwell','blair','lynchburg'} | set(formats.EXTRA_CITIES))
@@ -275,7 +308,7 @@ def parse(message, attachments):
     # Do not use dates in a quoted chain as a current NTP deadline.
     return {'pid':parsed.prism,'wo':parsed.work_order,'address':parsed.address,
             'city':parsed.city,'market':parsed.market,'ntp_due':parsed.due_date,
-            'type':category,
+            'type':category,'calendar_road_only':bool(calendar_site and not re.match(r'^\d+\s', parsed.address)),
             'subject':subject,'body':body,'crq_id':formats.crq_id(subject),'incident_id':formats.incident_id(subject),'planned_date':appointment.get('planned_date',''),'work_shift':approval.get('work_shift','')}
 
 def normalized_address(text):
@@ -309,7 +342,7 @@ def locate(store, item, linked=None):
             for long,short in [('road','rd'),('street','st'),('avenue','ave'),('drive','dr'),('court','ct'),('lane','ln'),('highway','hwy')]:
                 canonical_title=re.sub(r'\b'+long+r'\b',short,canonical_title)
             address_pattern=r'(?<![a-z0-9])'+r'[\W_]*'.join(map(re.escape,address))+r'(?![a-z0-9])'
-            address_exists = len(address)>7 and re.search(address_pattern,canonical_title)
+            address_exists = not item.get('calendar_road_only') and len(address)>7 and re.search(address_pattern,canonical_title)
             city_matches = not item['city'] or not v.get('City') or normalize(v['City']).startswith(normalize(item['city']))
             if address_exists and not city_matches and not match_pid and not match_wo:
                 raise ValueError('This street address already exists with a different city. Review before creating a job.')
