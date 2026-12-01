@@ -71,4 +71,51 @@ jobs:
               result = intake.parse({'subject': subject, 'body': {'contentType': 'text', 'content': body}}, [])
               assert (result['type'], result['address'].lower(), result['city'].lower(), result['market']) == ('Outage', address.lower(), city.lower(), 'Florence'), result
           print('Passed: Lake View, Marion, and Gibson outage routing')
+          import hashlib
+          recent = hashlib.sha256(b'new').hexdigest()
+          older = hashlib.sha256(b'old').hexdigest()
+          page_two = intake.graph.GRAPH_ROOT+'/users/jobs%40example.test/mailFolders/review/messages?$skiptoken=page2'
+          with patch.object(intake.graph, 'mailbox', return_value='jobs@example.test'), patch.object(intake.graph, '_request', side_effect=[
+              {'value': [{'id': 'recent-id', 'internetMessageId': 'new'}] + [{'id': str(i)} for i in range(99)], '@odata.nextLink': page_two},
+              {'value': [{'id': 'older-id', 'internetMessageId': 'old'}]},
+          ]):
+              assert intake.retry_candidates('mock', 'review', {recent: {'Last Checked': '2026-12-01'}, older: {'Last Checked': '2026-11-30'}}, set(), limit=1) == [(older, 'older-id')]
+          
+          with patch.object(intake, 'capture_email_files', side_effect=intake.SourceAttachmentIssue('ZIP needs a password')):
+              assert intake.capture_review_files(store, '', {}, 1, 42, [], key) == 'ZIP needs a password'
+              missing = Mock()
+              missing.list_row_attachments.return_value = []
+              try:
+                  intake.capture_review_files(missing, '', {}, 1, 42, [], key)
+              except intake.SourceAttachmentIssue:
+                  pass
+              else:
+                  raise AssertionError('Released a job before retaining the original email')
+          
+          conn.execute('DELETE FROM portal_intake_review')
+          conn.commit()
+          def interrupted_link(store, token, message, item, files, key, stats, db):
+              assert item['_review_target'] == 'florence:42'
+              assert conn.execute('SELECT job_key FROM portal_intake_review WHERE message_key=?', (key,)).fetchone()[0] == 'PENDING:florence:42'
+              if save.call_count == 1:
+                  raise TimeoutError('simulated interrupted attachment upload')
+              stats['attachment_followup'] = 'ZIP needs a password'
+              return 'florence:42'
+          with patch.object(review, 'records', return_value=(1, [{'Message Key': key, 'State': 'Needs review'}])), patch.object(review, 'find_message', return_value={'id': 'email', 'subject': subject}), patch.object(review, 'saved_review_job', return_value=''), patch.object(review.graph, 'access_token', return_value='mock'), patch.object(review.graph, 'list_attachments', return_value=[]), patch.object(review.graph, 'ensure_mail_folder', return_value='mock-folder'), patch.object(review.graph, 'move_message'), patch.object(intake, 'thread_match', return_value=None), patch.object(intake, 'locate', return_value=('Florence', 1, {'id': 42}, {})), patch.object(intake, 'audit'), patch.object(intake, 'write') as write, patch.object(intake, 'save_message', side_effect=interrupted_link) as save:
+              try:
+                  review.handle(store, lambda: conn, dict(payload, target='florence:42'))
+              except TimeoutError:
+                  pass
+              else:
+                  raise AssertionError('Expected an interrupted first save')
+              try:
+                  review.handle(store, lambda: conn, dict(payload, target='columbia:99'))
+              except ValueError as exc:
+                  assert 'different job selected' in str(exc), exc
+              else:
+                  raise AssertionError('Retry changed the linked job')
+              result = review.handle(store, lambda: conn, payload)
+              assert result['jobKey'] == 'florence:42' and 'Attachment follow-up:' in result['message'], result
+              assert write.call_args.args[2]['Portal Field Document Review'].startswith('Source file follow-up:')
+          print('Passed: pagination, fair retry order, verified attachment fallback, and interrupted reply link recovery')
           PY
