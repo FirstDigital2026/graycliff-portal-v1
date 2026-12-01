@@ -134,9 +134,9 @@ def _handle(store, db, payload):
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
         prior = c.execute('SELECT * FROM portal_intake_review WHERE message_key=?',(key,)).fetchone()
-        if prior:
+        if prior and prior['job_key']:
             raise ValueError('A review save is already recorded or awaiting confirmation. Refresh the queue and check the linked job before retrying.')
-        c.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)',(key,payload['actor'],time.time(),''))
+        if not prior: c.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)',(key,payload['actor'],time.time(),''))
     # Keep the durable claim after uncertain network errors; never automatically repeat a partial import.
     files = graph.list_attachments(token,message['id'],inline_content=False)
     stats = dict(created=0,updated=0,failed=0,ignored=0,replies=0)
