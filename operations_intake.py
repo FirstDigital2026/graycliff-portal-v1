@@ -207,7 +207,7 @@ def parse(message, attachments):
             parsed.address,parsed.city=next(iter(mst_sites.values()))
         elif len(mst_sites)>1:
             raise ValueError('Multiple explicit MST service sites. Office review is required.')
-        sites={}
+        parsed.address,parsed.city=next(iter(explicit_sites.values())) if len(explicit_sites:={normalized_address(m.group(1).strip()):(m.group(1).strip(),m.group(2).strip()) for m in re.finditer(r'\bAddress\s*:\s*'+pattern,body,re.I)})==1 else ('','') if len(explicit_sites)>1 else (parsed.address,parsed.city); sites={}
         for found in re.finditer(pattern,body,re.I):
             street,city=found.group(1).strip(),found.group(2).strip()
             compact=re.sub(r'[^a-z0-9]','',street.lower())
