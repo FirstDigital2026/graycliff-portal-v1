@@ -11,6 +11,7 @@ import re
 import threading
 import sqlite3
 import urllib.request
+import urllib.parse
 import email
 import email.policy
 import mimetypes
@@ -485,7 +486,10 @@ def message_item(store, message, attachments):
 def save_message(store, token, message, item, attachments, key, state, db=None, retry_db=None):
     with JOB_WRITE_GUARD:
         market, sid, row, jobtype, closed = save_job_row(store, message, item, key, state, db, retry_db)
-    capture_email_files(store,token,message,sid,row['id'],attachments,key)
+    if '_review_target' in item:
+        state['attachment_followup'] = capture_review_files(store, token, message, sid, row['id'], attachments, key)
+    else:
+        capture_email_files(store, token, message, sid, row['id'], attachments, key)
     if jobtype=='Project' and market!='History' and not closed:
         try:
             from mail_automation import bridge
@@ -674,6 +678,20 @@ def zip_member_files(files, max_files=100, max_bytes=100 * 1024 * 1024):
     return list(iter_zip_member_files(files, errors, max_files, max_bytes)), errors
 
 
+class SourceAttachmentIssue(ValueError):
+    """An attachment cannot be extracted after retaining the original email."""
+
+
+def capture_review_files(store, token, message, sid, row_id, attachments, key):
+    try:
+        capture_email_files(store, token, message, sid, row_id, attachments, key)
+    except SourceAttachmentIssue as exc:
+        if not any(a.get('name') == 'Email-'+key[:20]+'.eml' for a in store.list_row_attachments(sid, row_id)):
+            raise
+        return str(exc)
+    return ''
+
+
 def capture_email_files(store,token,message,sid,row_id,attachments,key):
     names = {a['name'] for a in store.list_row_attachments(sid,row_id)}
     raw = graph.get_message_mime(token,message['id'])
@@ -716,13 +734,13 @@ def capture_email_files(store,token,message,sid,row_id,attachments,key):
             names.add(name)
         saved_hashes.add(digest)
     if zip_errors:
-        raise ValueError('ZIP extraction needs office review; original email and ZIP retained. ' + '; '.join(zip_errors)[:700])
+        raise SourceAttachmentIssue('ZIP extraction needs office review; original email and ZIP retained. ' + '; '.join(zip_errors)[:700])
     for attachment in attachments:
         kind=attachment.get('@odata.type','')
         if kind=='#microsoft.graph.referenceAttachment':
-            raise ValueError('Cloud-linked attachment requires office review; original email retained. Download and attach the referenced file.')
+            raise SourceAttachmentIssue('Cloud-linked attachment requires office review; original email retained. Download and attach the referenced file.')
         if kind=='#microsoft.graph.fileAttachment' and not graph.attachment_bytes(attachment) and not any(n==attachment.get('name') for n,_,_ in parts):
-            raise ValueError('An attachment could not be extracted; original email retained. Office review required.')
+            raise SourceAttachmentIssue('An attachment could not be extracted; original email retained. Office review required.')
 
 def source_attachments(raw):
     """Keep regular files, inline/CID images, attached emails and data-URI pictures."""
@@ -877,6 +895,31 @@ def reconcile_terminal_receipts(store, db, sid, ledger):
     return reconciled
 
 
+def retry_candidates(token, folder_id, holds, claimed, limit=20):
+    """Find eligible held email across mailbox pages; attempt the oldest checks first."""
+    user = urllib.parse.quote(graph.mailbox(), safe='')
+    folder = urllib.parse.quote(folder_id, safe='')
+    path = f'{graph.GRAPH_ROOT}/users/{user}/mailFolders/{folder}/messages'
+    url = path+'?$top=100&$select=id,internetMessageId'
+    candidates = {}
+    seen = set()
+    endpoint = urllib.parse.urlsplit(path)
+    while url:
+        target = urllib.parse.urlsplit(url)
+        if ((target.scheme, target.netloc, urllib.parse.unquote(target.path)) !=
+            (endpoint.scheme, endpoint.netloc, urllib.parse.unquote(endpoint.path)) or url in seen):
+            raise ValueError('Unexpected mailbox review page.')
+        seen.add(url)
+        page = graph._request('GET', url, token=token)
+        for held in page.get('value', []):
+            key = hashlib.sha256(str(held.get('internetMessageId') or held['id']).encode()).hexdigest()
+            if key in holds and key not in claimed:
+                candidates[key] = held['id']
+        url = page.get('@odata.nextLink', '')
+    keys = sorted(candidates, key=lambda key: (str(holds[key].get('Last Checked') or ''), key))
+    return [(key, candidates[key]) for key in keys[:limit]]
+
+
 def run(store, db):
     # Three historical services use this repository. Only one may consume Inbox.
     if os.getenv('RENDER_SERVICE_ID','') != 'srv-d9p0jflbedkc73ds5tn0':
@@ -901,16 +944,20 @@ def run(store, db):
         ledger=store.get_sheet(sid,force=True)
         reconciled=reconcile_terminal_receipts(store,db,sid,ledger)
         holds={str(v.get('Message Key')):v for row in ledger.get('rows',[]) if (v:=vals(ledger,row)).get('State')=='Needs review' and str(v.get('Message Key')) not in reconciled and str(v.get('Detail','')).startswith(('Incident email contains multiple possible sites.', 'NTP completion date is missing.', 'Email format needs review: no reliable PID, NTP, CRQ or outage subject.', 'Area or job location is missing.'))}
-        retry_keys=set()
+        retry_keys = set()
         if holds:
-            for held in graph.list_folder_messages(token,review,top=40):
-                held_key=hashlib.sha256(str(held.get('internetMessageId') or held['id']).encode()).hexdigest()
-                if held_key not in holds:continue
-                with db() as connection:
-                    connection.execute('CREATE TABLE IF NOT EXISTS portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
-                    if connection.execute('SELECT 1 FROM portal_intake_review WHERE message_key=?',(held_key,)).fetchone():continue
-                messages.append(graph.get_message_details(token,held['id']))
+            with db() as connection:
+                connection.execute('CREATE TABLE IF NOT EXISTS portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
+                claimed = {row[0] for row in connection.execute('SELECT message_key FROM portal_intake_review')}
+            retry_messages = []
+            for held_key, message_id in retry_candidates(token, review, holds, claimed):
+                try:
+                    retry_messages.append(graph.get_message_details(token, message_id))
+                except Exception:
+                    audit(store, sid, held_key)
+                    continue
                 retry_keys.add(held_key)
+            messages = list(reversed(retry_messages)) + messages
         for message in reversed(messages):
             key = hashlib.sha256(str(message.get('internetMessageId') or message['id']).encode()).hexdigest()
             guard = message_guard(key)
