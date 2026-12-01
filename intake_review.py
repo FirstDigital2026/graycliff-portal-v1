@@ -68,6 +68,19 @@ def handle(store, db, payload):
         guard.release()
 
 
+def saved_review_job(store, key):
+    """Find a partially created job by the immutable source email key."""
+    matches = []
+    for market, sheet_id in intake.AREA.items():
+        sheet = store.get_sheet(sheet_id, force=True)
+        for row in sheet.get('rows', []):
+            if str(intake.vals(sheet, row).get('Portal Intake Key', '')) == key:
+                matches.append(market.lower()+':'+str(row['id']))
+    if len(matches) > 1:
+        raise ValueError('More than one job contains this exact source key. Verify the matching job before proceeding.')
+    return matches[0] if matches else ''
+
+
 def _handle(store, db, payload):
     if payload.get('role') not in ('office','lead') or not str(payload.get('actor','')).strip():
         raise ValueError('Office or lead technician access required.')
@@ -96,7 +109,7 @@ def _handle(store, db, payload):
             if c.execute('SELECT 1 FROM portal_intake_review WHERE message_key=?', (key,)).fetchone():
                 raise ValueError('A review save has already started for this email. Check its job before marking it no job needed.')
     token = graph.access_token()
-    message = find_message(token, key, include_inbox=row.get('State') == 'Received')
+    message = find_message(token, key, include_inbox=True)
     if action == 'dismiss':
         destination = graph.ensure_mail_folder(token, 'Reviewed - No job')
         with db() as c:
@@ -124,27 +137,42 @@ def _handle(store, db, payload):
         return result
     if payload.get('action') != 'resolve':
         raise ValueError('Unknown review action.')
-    item = reviewed_item(payload,message)
-    expected = str(payload.get('target',''))
-    item['_review_target'] = expected
-    found = intake.locate(store,item,intake.thread_match(store,message))
-    if expected:
-        if not found or found[0].lower()+':'+str(found[2]['id']) != expected:
-            raise ValueError('The reviewed details do not uniquely match the selected existing job. Check its location, PID and work order.')
-        if found[0]=='History':
-            raise ValueError('Historical jobs require office review before changing their source record.')
-    elif found:
-        raise ValueError('An existing job matches this email. Select that job to link the source instead of creating a duplicate.')
+    item = reviewed_item(payload, message)
+    expected = str(payload.get('target', ''))
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
-        prior = c.execute('SELECT * FROM portal_intake_review WHERE message_key=?',(key,)).fetchone()
-        if prior and prior['job_key']:
-            raise ValueError('A review save is already recorded or awaiting confirmation. Refresh the queue and check the linked job before retrying.')
-        if not prior: c.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)',(key,payload['actor'],time.time(),''))
-    # Keep the durable claim after uncertain network errors; never automatically repeat a partial import.
-    files = graph.list_attachments(token,message['id'],inline_content=False)
-    stats = dict(created=0,updated=0,failed=0,ignored=0,replies=0)
-    jobkey = intake.save_message(store,token,message,item,files,key,stats,db=db)
+        prior = c.execute('SELECT * FROM portal_intake_review WHERE message_key=?', (key,)).fetchone()
+    recovered = saved_review_job(store, key) if prior else ''
+    if prior and prior['job_key']:
+        previous = prior['job_key']
+        if recovered and recovered != previous or not intake.retained_import(store, key, previous):
+            raise ValueError('The previous save could not be verified. Its job and original email must be checked before retrying.')
+        recovered = previous
+    if recovered and expected and expected != recovered:
+        raise ValueError('This email was already saved to a different job. Refresh and open the saved job before retrying.')
+    stats = dict(created=0, updated=0, failed=0, ignored=0, replies=0)
+    if recovered:
+        market, rid = recovered.split(':', 1)
+        if market.title() not in intake.AREA:
+            raise ValueError('The saved job is no longer on an active board.')
+        if not prior['job_key']:
+            files = graph.list_attachments(token, message['id'], inline_content=False)
+            intake.capture_email_files(store, token, message, intake.AREA[market.title()], int(rid), files, key)
+        jobkey = recovered
+    else:
+        item['_review_target'] = expected
+        found = intake.locate(store, item, intake.thread_match(store, message))
+        if expected:
+            if not found or found[0].lower()+':'+str(found[2]['id']) != expected:
+                raise ValueError('The reviewed details do not uniquely match the selected existing job. Check its location, PID and work order.')
+            if found[0] == 'History':
+                raise ValueError('Historical jobs require office review before changing their source record.')
+        elif found:
+            raise ValueError('An existing job matches this email. Select that job to link the source instead of creating a duplicate.')
+        files = graph.list_attachments(token, message['id'], inline_content=False)
+        with db() as c:
+            c.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?) ON CONFLICT(message_key) DO UPDATE SET actor=excluded.actor, started=excluded.started', (key, payload['actor'], time.time(), ''))
+        jobkey = intake.save_message(store, token, message, item, files, key, stats, db=db)
     if expected and jobkey != expected:
         raise ValueError('Source job changed while saving. Office review required.')
     area,rid = jobkey.split(':')
@@ -153,10 +181,11 @@ def _handle(store, db, payload):
         raise ValueError('Original email retention could not be confirmed. Review the saved job before retrying.')
     detail = 'Reviewed in portal by '+str(payload['actor'])[:200]+'. Source email and work files retained.'
     if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
-    intake.audit(store,sid,key,State='Imported',Detail=detail,**{'Job Key':jobkey})
     with db() as c:
-        c.execute('INSERT OR REPLACE INTO operations_mail VALUES (?,?,?)',(key,jobkey,'Imported'))
-        c.execute('UPDATE portal_intake_review SET job_key=? WHERE message_key=?',(jobkey,key))
+        c.execute('CREATE TABLE IF NOT EXISTS operations_mail (message_key TEXT PRIMARY KEY, job_key TEXT, state TEXT)')
+        c.execute('INSERT OR REPLACE INTO operations_mail VALUES (?,?,?)', (key, jobkey, 'Imported'))
+        c.execute('UPDATE portal_intake_review SET job_key=? WHERE message_key=?', (jobkey, key))
+    intake.audit(store,sid,key,State='Imported',Detail=detail,**{'Job Key':jobkey})
     warning = ''
     try:
         graph.move_message(token,message['id'],graph.ensure_mail_folder(token,'Imported'))
