@@ -488,6 +488,7 @@ def reviewed_cutover_match(store, message):
 def message_item(store, message, attachments):
     confirmed_scope = spectrum_scope(message, attachments)
     linked = thread_match(store,message)
+    incident_target = None
     try:
         item = parse(message,attachments)
     except ValueError as exc:
@@ -504,6 +505,13 @@ def message_item(store, message, attachments):
                         'incident_id':incident}
         if not str(exc).startswith('Email format needs review:'):
             raise
+        subject = str(message.get('subject',''))
+        incident = formats.incident_id(subject)
+        sender = str(message.get('from', {}).get('emailAddress', {}).get('address', '')).lower()
+        if not linked and incident and sender.rsplit('@', 1)[-1] in {'spectrum.com', 'charter.com', 'graycliffent.com', 'firstdigitalsc.com'}:
+            exact = locate(store, {'pid':'', 'wo':'', 'address':'', 'city':'', 'incident_id':incident})
+            if exact and exact[3].get('Portal Job Type') == 'Outage':
+                linked = incident_target = exact
         if not linked:
             linked = reviewed_cutover_match(store, message)
         if not linked:
@@ -521,7 +529,10 @@ def message_item(store, message, attachments):
         item={'pid':str(old.get('Portal Project ID','')),'wo':str(old.get('Portal Work Order','')),
               'address':str(old.get('Task Name','')),'city':str(old.get('City','')),
               'market':linked[0],'ntp_due':'','type':str(old.get('Portal Job Type') or 'Standard'),
-              'subject':subject,'body':graph._plain_text((message.get('body') or {}).get('content',''))}
+              'subject':subject,'body':graph._plain_text((message.get('body') or {}).get('content','')),
+              'incident_id':incident}
+        if incident_target:
+            item['_incident_reply_target'] = (incident_target[1], incident_target[2]['id'])
     # Replies may inherit the scope of one exact existing operational job.
     # New jobs require affirmative Spectrum evidence, not just a PID or city.
     if not confirmed_scope and not linked and not locate(store,item):
@@ -577,6 +588,8 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         if item['wo'] and old.get('Portal Work Order') and item['wo']!=str(old['Portal Work Order']):
             raise ValueError('Reply work order differs from this chain’s job. Office review required.')
         found=linked
+    if '_incident_reply_target' in item and (not found or (found[1], found[2]['id']) != item['_incident_reply_target']):
+        raise ValueError('The job for this incident changed before saving. Office review required.')
     if '_review_target' in item:
         actual = found[0].lower()+':'+str(found[2]['id']) if found else ''
         if actual != item['_review_target']:
@@ -948,22 +961,21 @@ def retry_candidates(token, folder_id, holds, claimed, limit=20):
     path = f'{graph.GRAPH_ROOT}/users/{user}/mailFolders/{folder}/messages'
     url = path+'?$top=100&$select=id,internetMessageId'
     candidates = {}
-    seen = set()
-    endpoint = urllib.parse.urlsplit(path)
-    while url:
-        target = urllib.parse.urlsplit(url)
-        if ((target.scheme, target.netloc, urllib.parse.unquote(target.path)) !=
-            (endpoint.scheme, endpoint.netloc, urllib.parse.unquote(endpoint.path)) or url in seen):
-            raise ValueError('Unexpected mailbox review page.')
-        seen.add(url)
-        page = graph._request('GET', url, token=token)
-        for held in page.get('value', []):
+    for page in graph.message_pages(token, url):
+        for held in page:
             key = hashlib.sha256(str(held.get('internetMessageId') or held['id']).encode()).hexdigest()
             if key in holds and key not in claimed:
                 candidates[key] = held['id']
-        url = page.get('@odata.nextLink', '')
     keys = sorted(candidates, key=lambda key: (str(holds[key].get('Last Checked') or ''), key))
     return [(key, candidates[key]) for key in keys[:limit]]
+
+
+def move_intake_message(token, message_id, destination, stats):
+    """A folder move cannot invalidate an intake receipt or stop the batch."""
+    try:
+        graph.move_message(token, message_id, destination)
+    except Exception:
+        stats['mailMoveDeferred'] = stats.get('mailMoveDeferred', 0) + 1
 
 
 def run(store, db):
@@ -984,7 +996,7 @@ def run(store, db):
             reconcile_confirmed_import(store, sid, vals(ledger, row))
         seed_imported_threads(store,token,imported,db)
         stats = {'created':0,'updated':0,'failed':0,'ignored':0,'replies':0}
-        messages = graph.list_recent_messages(token,top=40)
+        messages = graph.list_recent_messages(token, top=40, all_pages=True)
         # Retry recognition holds after parser improvements. Never discard the
         # held source, and never replay an uncertain portal save automatically.
         ledger=store.get_sheet(sid,force=True)
@@ -1031,7 +1043,7 @@ def run(store, db):
                 try:
                     if prior and prior['state']=='Imported' and retained_import(store,key,prior['job_key']):
                         audit(store,sid,key,State='Imported',Detail='Existing job and retained original email verified; duplicate review entry reconciled.',**{'Job Key':prior['job_key']})
-                        graph.move_message(token,message['id'],imported)
+                        move_intake_message(token, message['id'], imported, stats)
                         continue
                     # An interrupted office save can still be in Inbox if a mailbox move failed.
                     if claimed_for_review:
@@ -1047,12 +1059,12 @@ def run(store, db):
                         try:
                             message=graph.get_message_details(token,message['id'])
                             issued=close_issued_bill(store,db,message,attachments,key,token)
-                            graph.move_message(token,message['id'],imported if issued['state']=='Completed' else review)
+                            move_intake_message(token, message['id'], imported if issued['state']=='Completed' else review, stats)
                             stats['billingCloseouts']=stats.get('billingCloseouts',0)+1
                         except Exception as exc:
                             workflow_record(db,key,'Issued billing','Needs attention',str(exc)[:350] if isinstance(exc,ValueError) else 'Billing closeout could not be confirmed. Original retained; check the job before retrying.',message.get('subject',''),message.get('receivedDateTime',''))
                             stats['failed']+=1
-                            graph.move_message(token,message['id'],review)
+                            move_intake_message(token, message['id'], review, stats)
                         continue
                     from kinetic_finance import candidate as is_commercial, ingest as ingest_commercial
                     if is_commercial(message,attachments):
@@ -1074,7 +1086,7 @@ def run(store, db):
                         recap=ingest_recap(store,db,message,attachments,key,token,sid)
                         workflow_record(db,key,'Billing recap','Needs attention' if recap['state']=='Needs review' else 'Completed',recap['detail'])
                         audit(store,sid,key,State=recap['state'],Detail=recap['detail'])
-                        graph.move_message(token,message['id'],review if recap['state']=='Needs review' else imported)
+                        move_intake_message(token, message['id'], review if recap['state']=='Needs review' else imported, stats)
                         stats['recaps']=stats.get('recaps',0)+1
                         continue
                     item = message_item(store,message,attachments)
@@ -1094,7 +1106,7 @@ def run(store, db):
                         connection.execute('INSERT OR REPLACE INTO operations_mail VALUES (?,?,?)',(key,jobkey,'Imported'))
                         if key in retry_keys:
                             connection.execute('UPDATE portal_intake_review SET job_key=? WHERE message_key=?',(jobkey,key))
-                    graph.move_message(token,message['id'],imported)
+                    move_intake_message(token, message['id'], imported, stats)
                 except ValueError as exc:
                     if phase=='reconciling billing recap':workflow_record(db,key,'Billing recap','Needs attention',str(exc)[:350])
                     if private_commercial:
@@ -1102,7 +1114,7 @@ def run(store, db):
                         stats['failed']+=1
                         continue
                     audit(store,sid,key,State='Needs review',Detail=str(exc))
-                    graph.move_message(token,message['id'],review)
+                    move_intake_message(token, message['id'], review, stats)
                     stats['ignored'] += 1
                 except Exception as exc:
                     if phase=='reconciling billing recap':workflow_record(db,key,'Billing recap','Needs attention','Recap comparison did not finish. Check its retained intake receipt.')
@@ -1115,7 +1127,7 @@ def run(store, db):
                     if diagnostic=='SmartsheetError':
                         diagnostic+=': '+str(exc)[:700]
                     audit(store,sid,key,Subject=message.get('subject',''),State='Import failed',Detail=f'Failed while {phase}. {diagnostic}. Check any partially saved job before retrying.',**{'Received At':message.get('receivedDateTime','')})
-                    graph.move_message(token,message['id'],failed)
+                    move_intake_message(token, message['id'], failed, stats)
                     stats['failed'] += 1
             finally:
                 guard.release()

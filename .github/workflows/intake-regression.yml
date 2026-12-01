@@ -203,4 +203,96 @@ jobs:
               else:
                   raise AssertionError('Ambiguous or inactive incident dispatched: '+rejected_body)
           print('Passed: direct and forwarded ticketed outage dispatch, address precedence, and ambiguous or inactive ticket rejection')
+          # Process messages past the first 40 and keep the regular preview API bounded.
+          from urllib.parse import quote
+          inbox_url = intake.graph.GRAPH_ROOT + '/users/' + quote('jobs@example.test') + '/mailFolders/inbox/messages?$skiptoken=older'
+          page_one = [{'id': str(i)} for i in range(40)]
+          with patch.object(intake.graph, 'mailbox', return_value='jobs@example.test'), patch.object(intake.graph, '_request', side_effect=[
+              {'value': page_one, '@odata.nextLink': inbox_url}, {'value': [{'id': 'older-outage'}]},
+          ]) as graph_request:
+              messages = intake.graph.list_recent_messages('mock', top=40, all_pages=True)
+              assert len(messages) == 41 and messages[-1]['id'] == 'older-outage'
+              assert graph_request.call_count == 2
+          with patch.object(intake.graph, 'mailbox', return_value='jobs@example.test'), patch.object(intake.graph, '_request', return_value={
+              'value': page_one, '@odata.nextLink': inbox_url,
+          }) as graph_request:
+              assert len(intake.graph.list_recent_messages('mock', top=40)) == 40
+              graph_request.assert_called_once()
+
+          # A looping review folder cannot block a valid source found in Import Failed.
+          held_id = 'source-from-failed'
+          held_key = hashlib.sha256(b'source-message').hexdigest()
+          loop_url = intake.graph.GRAPH_ROOT + '/users/jobs%40example.test/mailFolders/review/messages?$skiptoken=loop'
+          def folder_page(method, url, token):
+              if '/review/' in url:
+                  return {'value': [], '@odata.nextLink': loop_url}
+              return {'value': [{'id': held_id, 'internetMessageId': 'source-message'}]}
+          with patch.object(intake.graph, 'mailbox', return_value='jobs@example.test'), patch.object(intake.graph, 'find_mail_folder_id', side_effect=lambda token, folder: 'review' if folder == 'Manual Review' else 'failed'), patch.object(intake.graph, '_request', side_effect=folder_page) as graph_request, patch.object(intake.graph, 'get_message_details', return_value={'id': held_id}):
+              assert review.find_message('mock', held_key)['id'] == held_id
+              assert graph_request.call_count == 3
+              try:
+                  review.find_message('mock', '1' * 64)
+              except ValueError as exc:
+                  assert 'incomplete source listing' in str(exc), exc
+              else:
+                  raise AssertionError('Looping source lookup did not report an incomplete listing')
+
+          # An exact, unique incident can attach a trusted status update from a new thread.
+          incident = 'INC005002949153'
+          status = {'subject': 'Re: '+incident, 'conversationId': 'new-thread', 'from': {'emailAddress': {'address': 'dispatch@spectrum.com'}}, 'body': {'content': 'Splicer is on site. Testing now.'}}
+          existing = ('Florence', 1, {'id': 42}, {'Task Name': '617 W Lucas St', 'City': 'Florence', 'Portal Job Type': 'Outage', 'Portal Incident ID': incident})
+          with patch.object(intake, 'thread_match', return_value=None), patch.object(intake, 'reviewed_cutover_match', return_value=None), patch.object(intake, 'locate', return_value=existing) as locate:
+              reply = intake.message_item(Mock(), status, [])
+              assert reply['incident_id'] == incident and reply['_incident_reply_target'] == (1, 42), reply
+              assert locate.call_args.args[1]['incident_id'] == incident
+              locate.return_value = None
+              try:
+                  intake.save_job_row(Mock(), status, reply, key, {}, None)
+              except ValueError as exc:
+                  assert 'changed before saving' in str(exc), exc
+              else:
+                  raise AssertionError('An unmatched status email created a new job')
+              for email_message in [status, dict(status, **{'from': {'emailAddress': {'address': 'other@example.test'}}})]:
+                  if email_message is not status:
+                      locate.return_value = existing
+                  try:
+                      intake.message_item(Mock(), email_message, [])
+                  except ValueError as exc:
+                      assert 'review' in str(exc), exc
+                  else:
+                      raise AssertionError('An unmatched or untrusted status email was accepted')
+
+          # Force folder moves to fail both after a save and after a parse rejection.
+          with ExitStack() as ctx:
+              def mock(obj, attr, **kwargs):
+                  return ctx.enter_context(patch.object(obj, attr, **kwargs))
+              ctx.enter_context(patch.dict(os.environ, {'RENDER_SERVICE_ID': 'srv-d9p0jflbedkc73ds5tn0'}))
+              mock(intake, 'ledger_id', return_value=1)
+              mock(intake, 'seed_imported_threads')
+              audit = mock(intake, 'audit')
+              mock(intake, 'message_item', side_effect=[{}, ValueError('Ambiguous routing'), {}])
+              mock(intake, 'notify_import_assignment', return_value=None)
+              mock(intake.urllib.request, 'urlopen')
+              mock(intake.graph, 'access_token', return_value='mock')
+              mock(intake.graph, 'ensure_mail_folder', side_effect=lambda token, folder: folder)
+              listed = mock(intake.graph, 'list_recent_messages', return_value=[{'id': 'move-'+str(i)} for i in (3, 2, 1)])
+              mock(intake.graph, 'list_attachments', return_value=[])
+              mock(intake.formats, 'enrich_push_parent', return_value=[])
+              moves = mock(intake.graph, 'move_message', side_effect=[TimeoutError(), TimeoutError(), None])
+              saved = mock(intake, 'save_message', side_effect=['florence:100', 'florence:101'])
+              for name in ('billing_closeout', 'kinetic_finance', 'billing_recaps'):
+                  mock(__import__(name), 'candidate', return_value=False)
+              mock(__import__('billing_recaps'), 'sync_sheet')
+              mock(__import__('financial_workflow'), 'monitor')
+              intake_store = Mock()
+              intake_store.get_sheet.return_value = {'rows': []}
+              result = intake.run(intake_store, lambda: conn)
+              assert result['ok'] and result['mailMoveDeferred'] == 2 and result['ignored'] == 1 and result['failed'] == 0, result
+              listed.assert_called_once_with('mock', top=40, all_pages=True)
+              assert [c.args[1:] for c in moves.call_args_list] == [('move-1', 'Imported'), ('move-2', 'Manual Review'), ('move-3', 'Imported')]
+              assert [c.args[2]['id'] for c in saved.call_args_list] == ['move-1', 'move-3']
+              assert 'Import failed' not in [c.kwargs.get('State') for c in audit.call_args_list]
+              imported_key = hashlib.sha256(b'move-1').hexdigest()
+              assert conn.execute('SELECT state FROM operations_mail WHERE message_key=?', (imported_key,)).fetchone()[0] == 'Imported'
+          print('Passed: older Inbox messages, bounded source lookup, exact cross-thread incident replies, and isolated Graph move failures')
           PY

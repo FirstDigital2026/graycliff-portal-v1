@@ -24,19 +24,21 @@ def find_message(token, key, include_inbox=False):
     # Resolve by stable source hash, never by a browser-supplied mailbox or Graph ID.
     user = urllib.parse.quote(graph.mailbox(), safe='')
     folders = ('Manual Review', 'Import Failed', 'inbox') if include_inbox else ('Manual Review', 'Import Failed')
+    incomplete = False
     for name in folders:
         folder = 'inbox' if name == 'inbox' else graph.find_mail_folder_id(token, name)
         if not folder:
             continue
         url = graph.GRAPH_ROOT+'/users/'+user+'/mailFolders/'+urllib.parse.quote(folder,safe='')+'/messages?$top=100&$select=id,internetMessageId'
-        while url:
-            if not url.startswith(graph.GRAPH_ROOT+'/users/'+user+'/'):
-                raise ValueError('Unexpected source page.')
-            page = graph._request('GET',url,token=token)
-            for item in page.get('value',[]):
-                if hashlib.sha256(str(item.get('internetMessageId') or item['id']).encode()).hexdigest() == key:
-                    return graph.get_message_details(token,item['id'])
-            url = page.get('@odata.nextLink','')
+        try:
+            for page in graph.message_pages(token, url):
+                for item in page:
+                    if hashlib.sha256(str(item.get('internetMessageId') or item['id']).encode()).hexdigest() == key:
+                        return graph.get_message_details(token, item['id'])
+        except ValueError:
+            incomplete = True
+    if incomplete:
+        raise ValueError('Outlook returned an incomplete source listing. The email is still held. Refresh the queue and retry.')
     raise ValueError('This email is no longer in the review folders. Refresh the queue before continuing.')
 
 def reviewed_item(payload, message):
