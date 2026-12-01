@@ -53,4 +53,22 @@ jobs:
               else:
                   raise AssertionError('Conflicting retry target was accepted')
           print('Passed: different email lock, interrupted review recovery, duplicate prevention, conflicting target rejection')
+          retry_db = Mock()
+          with patch.object(intake, 'thread_match', return_value=None), patch.object(intake, 'locate', return_value=None):
+              try:
+                  intake.save_job_row(Mock(), {}, {'market': '', 'address': '', 'type': 'CRQ'}, key, {}, None, retry_db)
+              except ValueError as exc:
+                  assert 'Area or job location is missing' in str(exc), exc
+              else:
+                  raise AssertionError('An addressless CRQ was allowed to create a job')
+          retry_db.assert_not_called()
+          print('Passed: failed routing stays eligible for automatic retry')
+          for subject, body, address, city in [
+              ('No Light 2B40E', 'Address: 1603 GRAIN BIN RD, LAKE VIEW, SC 29563-5672\n3998 Claussen Road, Florence, SC', '1603 GRAIN BIN RD', 'Lake View'),
+              ('2564 Methodist Church Rd, Marion, SC, 29571', 'Please engage a splicer for no light at the MST.', '2564 Methodist Church Rd', 'Marion'),
+              ('7500 X Way Rd Unit A SB, Gibson NC, 28343, Node: 2A20E', 'Please engage a splicer for no light. DL-FLORENCE-CONSTRUCTION@charter.com', '7500 X Way Rd Unit A SB', 'Gibson'),
+          ]:
+              result = intake.parse({'subject': subject, 'body': {'contentType': 'text', 'content': body}}, [])
+              assert (result['type'], result['address'].lower(), result['city'].lower(), result['market']) == ('Outage', address.lower(), city.lower(), 'Florence'), result
+          print('Passed: Lake View, Marion, and Gibson outage routing')
           PY
