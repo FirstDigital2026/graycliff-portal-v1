@@ -142,9 +142,14 @@ def _handle(store, db, payload):
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
         prior = c.execute('SELECT * FROM portal_intake_review WHERE message_key=?', (key,)).fetchone()
-    recovered = saved_review_job(store, key) if prior else ''
-    if prior and prior['job_key']:
-        previous = prior['job_key']
+    previous = str(prior['job_key'] or '') if prior else ''
+    pending_target = previous.removeprefix('PENDING:') if previous.startswith('PENDING:') else ''
+    if pending_target:
+        if expected and expected != pending_target:
+            raise ValueError('This email already has a different job selected. Retry with the original job.')
+        expected = pending_target
+    recovered = saved_review_job(store, key) if prior and not pending_target else ''
+    if previous and not pending_target:
         if recovered and recovered != previous or not intake.retained_import(store, key, previous):
             raise ValueError('The previous save could not be verified. Its job and original email must be checked before retrying.')
         recovered = previous
@@ -157,7 +162,7 @@ def _handle(store, db, payload):
             raise ValueError('The saved job is no longer on an active board.')
         if not prior['job_key']:
             files = graph.list_attachments(token, message['id'], inline_content=False)
-            intake.capture_email_files(store, token, message, intake.AREA[market.title()], int(rid), files, key)
+            stats['attachment_followup'] = intake.capture_review_files(store, token, message, intake.AREA[market.title()], int(rid), files, key)
         jobkey = recovered
     else:
         item['_review_target'] = expected
@@ -171,7 +176,11 @@ def _handle(store, db, payload):
             raise ValueError('An existing job matches this email. Select that job to link the source instead of creating a duplicate.')
         files = graph.list_attachments(token, message['id'], inline_content=False)
         with db() as c:
-            c.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?) ON CONFLICT(message_key) DO UPDATE SET actor=excluded.actor, started=excluded.started', (key, payload['actor'], time.time(), ''))
+            claim = 'PENDING:'+expected if expected else ''
+            c.execute(
+                'INSERT INTO portal_intake_review VALUES (?,?,?,?) ON CONFLICT(message_key) DO UPDATE SET actor=excluded.actor, started=excluded.started, job_key=excluded.job_key',
+                (key, payload['actor'], time.time(), claim),
+            )
         jobkey = intake.save_message(store, token, message, item, files, key, stats, db=db)
     if expected and jobkey != expected:
         raise ValueError('Source job changed while saving. Office review required.')
@@ -179,7 +188,14 @@ def _handle(store, db, payload):
     attachments = store.list_row_attachments(intake.AREA[area.title()],int(rid))
     if not any(a.get('name') == 'Email-'+key[:20]+'.eml' for a in attachments):
         raise ValueError('Original email retention could not be confirmed. Review the saved job before retrying.')
-    detail = 'Reviewed in portal by '+str(payload['actor'])[:200]+'. Source email and work files retained.'
+    file_followup = stats.get('attachment_followup', '')
+    if file_followup:
+        intake.write(store, intake.AREA[area.title()], {
+            'Portal Field Document Review': 'Source file follow-up: '+file_followup,
+        }, int(rid))
+    detail = 'Reviewed in portal by '+str(payload['actor'])[:200]+'. '
+    detail += ('Original email retained. Source file follow-up: '+file_followup
+               if file_followup else 'Source email and work files retained.')
     if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS operations_mail (message_key TEXT PRIMARY KEY, job_key TEXT, state TEXT)')
@@ -191,7 +207,9 @@ def _handle(store, db, payload):
         graph.move_message(token,message['id'],graph.ensure_mail_folder(token,'Imported'))
     except Exception:
         warning = ' The original remains in Outlook; its folder move needs office attention.'
-    return {'jobKey':jobkey,'message':'Job saved. Original email and work files retained.'+warning}
+    confirmation = ('Job saved and original email retained. Attachment follow-up: '+file_followup
+                    if file_followup else 'Job saved. Original email and work files retained.')
+    return {'jobKey': jobkey, 'message': confirmation+warning}
 
 def install(app, store, db):
     from flask import request, jsonify
