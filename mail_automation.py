@@ -42,16 +42,87 @@ def wake(store,db):
 
 def install(app,store,db):
     from flask import request,jsonify
+
+    def authorized(path):
+        raw=request.get_data()
+        ts=request.headers.get('X-FDGC-Time','')
+        key=os.getenv('GRAYCLIFF_BRIDGE_SECRET','') or store.token
+        if not key or not re.fullmatch(r'[0-9]{10}',ts) or abs(time.time()-int(ts))>300:
+            return False
+        canonical='fdgc-mail-bridge-v1\n'+ts+'\nPOST\n'+path+'\n'+hashlib.sha256(raw).hexdigest()
+        expected=hmac.new(key.encode(),canonical.encode(),hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected,request.headers.get('X-FDGC-Signature',''))
+
+    recovery_path='/api/portal/completion-email'
+
+    @app.post(recovery_path)
+    def completion_email():
+        if not authorized(recovery_path):
+            return jsonify({'error':'Unauthorized'}),403
+        if os.getenv('RENDER_SERVICE_ID','')!=OWNER_SERVICE:
+            return jsonify({'error':'Completion email recovery is unavailable on this service.'}),503
+        payload=request.get_json(silent=True) or {}
+        if not isinstance(payload,dict):
+            return jsonify({'error':'Invalid recovery request.'}),400
+        job_key=payload.get('jobKey')
+        action=payload.get('action')
+        if not isinstance(job_key,str) or not re.fullmatch(r'(florence|columbia):[0-9]+',job_key) or action not in ('status','retry'):
+            return jsonify({'error':'Invalid completion email reference.'}),400
+        result=completion_email_recovery(db,job_key,action=='retry')
+        if result['state']=='RETRY_QUEUED':
+            wake(store,db)
+        return jsonify(result),200
+
     path='/api/portal/process-updates'
     @app.post(path)
     def process_updates_now():
-        raw=request.get_data();ts=request.headers.get('X-FDGC-Time','');given=request.headers.get('X-FDGC-Signature','');key=os.getenv('GRAYCLIFF_BRIDGE_SECRET','') or store.token
-        canonical='fdgc-mail-bridge-v1\n'+ts+'\nPOST\n'+path+'\n'+hashlib.sha256(raw).hexdigest()
-        if not ts.isdigit() or abs(time.time()-int(ts))>300 or not hmac.compare_digest(hmac.new(key.encode(),canonical.encode(),hashlib.sha256).hexdigest(),given):return jsonify({'error':'Unauthorized'}),403
+        if not authorized(path):return jsonify({'error':'Unauthorized'}),403
         p=request.get_json(silent=True) or {}
         if not re.fullmatch(r'[a-f0-9-]{36}',str(p.get('eventId',''))):return jsonify({'error':'Invalid event reference'}),400
         wake(store,db)
         return jsonify({'queued':True,'eventId':p['eventId']}),202
+
+
+def completion_email_recovery(db,job_key,retry=False):
+    initialize(db)
+    with db() as connection:
+        if retry:
+            connection.execute('BEGIN IMMEDIATE')
+        rows=connection.execute(
+            'SELECT * FROM mail_event_outbox WHERE job_key=? ORDER BY seq DESC',(job_key,)
+        ).fetchall()
+        completions=[(row,json.loads(row['payload'])) for row in rows]
+        completions=[(row,event) for row,event in completions if event.get('status')=='Field complete']
+        if not completions:
+            return {'state':'NOT_FOUND','detail':'No completion email is recorded in the queue yet.','canRetry':False}
+
+        row,event=completions[0]
+        incident=event.get('job',{}).get('incidentId','')
+        related=[candidate for candidate,prior in completions if prior.get('job',{}).get('incidentId','')==incident]
+        for state,message in (
+            ('ACCEPTED','Microsoft accepted a completion email for this outage or job.'),
+            ('UNCERTAIN','The send outcome is uncertain. Review Sent Items before sending anything else.'),
+            ('DISPATCHING','A completion email is being sent. Check its status again shortly.'),
+            ('UNCERTAIN_SOURCE','The portal could not confirm the original status event. Review the job history and Sent Items.'),
+        ):
+            if any(candidate['state']==state for candidate in related):
+                return {'state':state,'detail':message,'canRetry':False}
+
+        policy=connection.execute("SELECT value FROM mail_bridge_meta WHERE key='live_after'").fetchone()
+        other_sending=any(candidate['event_id']!=row['event_id'] and candidate['state'] in ('NEW','READY','NEEDS_ATTENTION') for candidate in related)
+        can_retry=bool(
+            SEND_ARMED and policy and after_activation(event['at'],policy[0]) and
+            not other_sending and not row['sent_at'] and eligible(event) and
+            row['state'] in ('NEEDS_ATTENTION','NEEDS_THREAD_REVIEW')
+        )
+        if retry and can_retry:
+            connection.execute(
+                "UPDATE mail_event_outbox SET state='NEW',detail=?,approved_at=NULL,prepared_at=NULL WHERE event_id=?",
+                ('Office requested another attempt of the existing completion email.',row['event_id']),
+            )
+            return {'state':'RETRY_QUEUED','detail':'Retry queued. Refresh the email status to see the outcome.','canRetry':False}
+        return {'state':row['state'],'detail':row['detail'],'canRetry':can_retry}
+
 
 class ThreadReview(RuntimeError):
     pass
