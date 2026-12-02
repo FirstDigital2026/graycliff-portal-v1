@@ -95,13 +95,22 @@ def completion_email_recovery(db,job_key,retry=False,receipt=None):
     with db() as connection:
         if retry or receipt:
             connection.execute('BEGIN IMMEDIATE')
+        receipt_key='manual_completion:'+job_key
+        manual=connection.execute('SELECT value FROM mail_bridge_meta WHERE key=?',(receipt_key,)).fetchone()
+        if manual:
+            return {'state':'RECORDED_SENT','detail':manual[0],'canRetry':False}
         rows=connection.execute(
             'SELECT * FROM mail_event_outbox WHERE job_key=? ORDER BY seq DESC',(job_key,)
         ).fetchall()
         completions=[(row,json.loads(row['payload'])) for row in rows]
         completions=[(row,event) for row,event in completions if event.get('status')=='Field complete']
         if not completions:
-            return {'state':'NOT_FOUND','detail':'No completion email is recorded in the queue yet.','canRetry':False}
+            if not receipt:
+                return {'state':'NOT_FOUND','detail':'No completion email is recorded in the queue. If the completion was sent from Outlook, record it here.','canRetry':False,'canRecord':True}
+            detail=f'{receipt} (recorded {now()}). No automatic completion email will be sent for this recorded closeout.'
+            connection.execute('INSERT INTO mail_bridge_meta(key,value) VALUES(?,?)',(receipt_key,detail))
+            connection.execute("UPDATE mail_event_outbox SET state='SUPERSEDED',detail='Progress update replaced by a confirmed manual completion email.' WHERE job_key=? AND sent_at IS NULL AND state IN ('NEW','READY','NEEDS_ATTENTION','NEEDS_THREAD_REVIEW','PAUSED')",(job_key,))
+            return {'state':'RECORDED_SENT','detail':detail,'canRetry':False}
 
         row,event=completions[0]
         incident=event.get('job',{}).get('incidentId','')
@@ -522,8 +531,11 @@ def prepare(store,db):
             if not re.fullmatch(r'[a-f0-9-]{36}',str(e.get('eventId',''))):raise RuntimeError('Invalid event identifier.')
             state='NEW' if eligible(e) else ('NOT_REQUIRED' if e.get('committed') else 'UNCERTAIN_SOURCE')
             with db() as c:
-                c.execute('INSERT OR IGNORE INTO mail_event_outbox(event_id,seq,job_key,payload,state,created_at) VALUES(?,?,?,?,?,?)',
-                          (e['eventId'],e['seq'],e['jobKey'],json.dumps(e),state,e['at']))
+                c.execute('''INSERT OR IGNORE INTO mail_event_outbox(event_id,seq,job_key,payload,state,detail,created_at)
+                             SELECT ?,?,?,?,
+                               CASE WHEN ? IN ('NEW','UNCERTAIN_SOURCE') AND EXISTS(SELECT 1 FROM mail_bridge_meta WHERE key=?) THEN 'SUPERSEDED' ELSE ? END,
+                               COALESCE((SELECT value FROM mail_bridge_meta WHERE key=?),''),?''',
+                          (e['eventId'],e['seq'],e['jobKey'],json.dumps(e),state,'manual_completion:'+e['jobKey'],state,'manual_completion:'+e['jobKey'],e['at']))
                 c.execute("INSERT OR REPLACE INTO mail_bridge_meta VALUES('cursor',?)",(str(e['seq']),))
         retry_photo_size_holds(db)
         with db() as c:
