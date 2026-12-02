@@ -66,9 +66,16 @@ def install(app,store,db):
             return jsonify({'error':'Invalid recovery request.'}),400
         job_key=payload.get('jobKey')
         action=payload.get('action')
-        if not isinstance(job_key,str) or not re.fullmatch(r'(florence|columbia):[0-9]+',job_key) or action not in ('status','retry'):
+        if not isinstance(job_key,str) or not re.fullmatch(r'(florence|columbia):[0-9]+',job_key) or action not in ('status','retry','record_sent'):
             return jsonify({'error':'Invalid completion email reference.'}),400
-        result=completion_email_recovery(db,job_key,action=='retry')
+        receipt=None
+        if action=='record_sent':
+            reference=payload.get('reference')
+            actor=payload.get('actor')
+            if not isinstance(reference,str) or not 8<=len(reference.strip())<=300 or not isinstance(actor,str) or not 1<=len(actor)<=120:
+                return jsonify({'error':'A Sent Items reference and office actor are required.'}),400
+            receipt=f'{actor} confirmed a manual completion email. Reference: {reference.strip()}'
+        result=completion_email_recovery(db,job_key,action=='retry',receipt)
         if result['state']=='RETRY_QUEUED':
             wake(store,db)
         return jsonify(result),200
@@ -83,10 +90,10 @@ def install(app,store,db):
         return jsonify({'queued':True,'eventId':p['eventId']}),202
 
 
-def completion_email_recovery(db,job_key,retry=False):
+def completion_email_recovery(db,job_key,retry=False,receipt=None):
     initialize(db)
     with db() as connection:
-        if retry:
+        if retry or receipt:
             connection.execute('BEGIN IMMEDIATE')
         rows=connection.execute(
             'SELECT * FROM mail_event_outbox WHERE job_key=? ORDER BY seq DESC',(job_key,)
@@ -99,14 +106,29 @@ def completion_email_recovery(db,job_key,retry=False):
         row,event=completions[0]
         incident=event.get('job',{}).get('incidentId','')
         related=[candidate for candidate,prior in completions if prior.get('job',{}).get('incidentId','')==incident]
+        states={candidate['state'] for candidate in related}
+        recorded=next((candidate for candidate in related if candidate['state']=='RECORDED_SENT'),None)
+        if recorded:
+            return {'state':'RECORDED_SENT','detail':recorded['detail'],'canRetry':False}
+        if 'ACCEPTED' in states:
+            return {'state':'ACCEPTED','detail':'Microsoft accepted a completion email for this job.','canRetry':False}
+        if 'DISPATCHING' in states:
+            return {'state':'DISPATCHING','detail':'A completion email is being sent. Check its status again shortly.','canRetry':False}
+        if receipt:
+            detail=f'{receipt} (recorded {now()}). No automatic completion email will be sent for this recorded closeout.'
+            for candidate in related:
+                connection.execute("UPDATE mail_event_outbox SET state='RECORDED_SENT',detail=? WHERE event_id=? AND sent_at IS NULL",(detail,candidate['event_id']))
+            for candidate in rows:
+                prior=json.loads(candidate['payload'])
+                if candidate['seq']<row['seq'] and prior.get('job',{}).get('incidentId','')==incident and prior.get('status') in {'Today','En route','On site','Working','On hold'}:
+                    connection.execute("UPDATE mail_event_outbox SET state='SUPERSEDED',detail='Progress update replaced by a confirmed manual completion email.' WHERE event_id=? AND sent_at IS NULL AND state IN ('NEW','READY','NEEDS_ATTENTION','NEEDS_THREAD_REVIEW','PAUSED')",(candidate['event_id'],))
+            return {'state':'RECORDED_SENT','detail':detail,'canRetry':False}
         for state,message in (
-            ('ACCEPTED','Microsoft accepted a completion email for this outage or job.'),
-            ('UNCERTAIN','The send outcome is uncertain. Review Sent Items before sending anything else.'),
-            ('DISPATCHING','A completion email is being sent. Check its status again shortly.'),
-            ('UNCERTAIN_SOURCE','The portal could not confirm the original status event. Review the job history and Sent Items.'),
+            ('UNCERTAIN','The send outcome is uncertain. Check Sent Items. Record the email only if you confirm it was sent.'),
+            ('UNCERTAIN_SOURCE','The source status could not be confirmed. Review the job history and Sent Items.'),
         ):
-            if any(candidate['state']==state for candidate in related):
-                return {'state':state,'detail':message,'canRetry':False}
+            if state in states:
+                return {'state':state,'detail':message,'canRetry':False,'canRecord':True}
 
         policy=connection.execute("SELECT value FROM mail_bridge_meta WHERE key='live_after'").fetchone()
         other_sending=any(candidate['event_id']!=row['event_id'] and candidate['state'] in ('NEW','READY','NEEDS_ATTENTION') for candidate in related)
@@ -121,7 +143,7 @@ def completion_email_recovery(db,job_key,retry=False):
                 ('Office requested another attempt of the existing completion email.',row['event_id']),
             )
             return {'state':'RETRY_QUEUED','detail':'Retry queued. Refresh the email status to see the outcome.','canRetry':False}
-        return {'state':row['state'],'detail':row['detail'],'canRetry':can_retry}
+        return {'state':row['state'],'detail':row['detail'],'canRetry':can_retry,'canRecord':True}
 
 
 class ThreadReview(RuntimeError):
@@ -527,11 +549,11 @@ def prepare(store,db):
                 if not changed:continue
                 if ready:dispatch(db,e['eventId'],store)
             except ThreadReview as ex:
-                with db() as c:c.execute("UPDATE mail_event_outbox SET state='NEEDS_THREAD_REVIEW',detail=? WHERE event_id=? AND state NOT IN ('ACCEPTED','DISPATCHING','UNCERTAIN','SUPERSEDED')",(str(ex),e['eventId']))
+                with db() as c:c.execute("UPDATE mail_event_outbox SET state='NEEDS_THREAD_REVIEW',detail=? WHERE event_id=? AND state IN ('NEW','READY','NEEDS_ATTENTION','NEEDS_THREAD_REVIEW')",(str(ex),e['eventId']))
             except graph.GraphImportError:
                 with db() as c:c.execute("UPDATE mail_event_outbox SET state='NEEDS_ATTENTION',prepared_at=?,detail='Microsoft mailbox lookup is unavailable. This unsent update will retry automatically.' WHERE event_id=? AND sent_at IS NULL AND state IN ('NEW','NEEDS_ATTENTION')",(now(),e['eventId']))
             except Exception:
-                with db() as c:c.execute("UPDATE mail_event_outbox SET state='NEEDS_ATTENTION',prepared_at=?,detail='Preparation needs attention; no automatic retry of uncertain sends.' WHERE event_id=? AND state NOT IN ('UNCERTAIN','DISPATCHING','ACCEPTED')",(now(),e['eventId']))
+                with db() as c:c.execute("UPDATE mail_event_outbox SET state='NEEDS_ATTENTION',prepared_at=?,detail='Preparation needs attention; no automatic retry of uncertain sends.' WHERE event_id=? AND state IN ('NEW','READY','NEEDS_ATTENTION','NEEDS_THREAD_REVIEW')",(now(),e['eventId']))
         supersede_delivered_completion(db)
         result=report(db)
         with db() as c:last=c.execute("SELECT value FROM mail_bridge_meta WHERE key='backup_checked'").fetchone()
