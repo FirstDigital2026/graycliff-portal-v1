@@ -31,7 +31,8 @@ def inventory(store):
             if str(values.get('Status', '')).casefold() in {'billed', 'canceled', 'cancelled', 'closed'} or values.get('Portal Billing Status') == 'Submitted':
                 continue
             for attachment in row.get('attachments', []):
-                if attachment.get('attachmentType', 'FILE') == 'FILE' and str(attachment.get('name', '')).lower().endswith('.zip'):
+                name = str(attachment.get('name', '')).lower()
+                if attachment.get('attachmentType', 'FILE') == 'FILE' and name.endswith('.zip') and not re.fullmatch(r'email-[a-f0-9]{20}\.eml\.zip', name):
                     yield sid, row['id'], {**attachment, '_row_names': [a['name'] for a in row.get('attachments', [])]}
 
 

@@ -38,7 +38,7 @@ def finish(store,db,token,jobkey,key):
         if values.get('Portal Intake Key')!=key:raise ValueError('Receipt source does not identify this new job.')
         class SourceStore:
             def list_row_attachments(self,sheet_id,row_id):
-                return [a for a in store.list_row_attachments(sheet_id,row_id) if a.get('name')=='Email-'+key[:20]+'.eml']
+                return [a for a in store.list_row_attachments(sheet_id,row_id) if a.get('name') in intake.review_source_names(key)]
             def download_attachment(self,*args):return store.download_attachment(*args)
         route=mail.resolve_thread(SourceStore(),token,{'sheetId':sid,'rowId':rid})
         message=draft(jobkey,str(values.get('Task Name','')),route)

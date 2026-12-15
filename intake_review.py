@@ -163,8 +163,9 @@ def _handle(store, db, payload):
         if market.title() not in intake.AREA:
             raise ValueError('The saved job is no longer on an active board.')
         if not prior['job_key']:
-            files = graph.list_attachments(token, message['id'], inline_content=False)
-            stats['attachment_followup'] = intake.capture_review_files(store, token, message, intake.AREA[market.title()], int(rid), files, key)
+            files, stream = intake.review_attachment_inputs(token, message['id'])
+            stats['attachment_followup'] = intake.capture_review_files(
+                store, token, message, intake.AREA[market.title()], int(rid), files, key, stream=stream)
         jobkey = recovered
     else:
         item['_review_target'] = expected
@@ -176,19 +177,20 @@ def _handle(store, db, payload):
                 raise ValueError('Historical jobs require office review before changing their source record.')
         elif found:
             raise ValueError('An existing job matches this email. Select that job to link the source instead of creating a duplicate.')
-        files = graph.list_attachments(token, message['id'], inline_content=False)
+        files, stream = intake.review_attachment_inputs(token, message['id'])
         with db() as c:
             claim = 'PENDING:'+expected if expected else ''
             c.execute(
                 'INSERT INTO portal_intake_review VALUES (?,?,?,?) ON CONFLICT(message_key) DO UPDATE SET actor=excluded.actor, started=excluded.started, job_key=excluded.job_key',
                 (key, payload['actor'], time.time(), claim),
             )
+        item['_review_stream'] = stream
         jobkey = intake.save_message(store, token, message, item, files, key, stats, db=db)
     if expected and jobkey != expected:
         raise ValueError('Source job changed while saving. Office review required.')
     area,rid = jobkey.split(':')
     attachments = store.list_row_attachments(intake.AREA[area.title()],int(rid))
-    if not any(a.get('name') == 'Email-'+key[:20]+'.eml' for a in attachments):
+    if not any(a.get('name') in intake.review_source_names(key) for a in attachments):
         raise ValueError('Original email retention could not be confirmed. Review the saved job before retrying.')
     file_followup = stats.get('attachment_followup', '')
     if file_followup:
@@ -224,5 +226,6 @@ def install(app, store, db):
             return jsonify(handle(store,db,request.get_json() or {}))
         except ValueError as exc:
             return jsonify({'error':str(exc)}),400
-        except Exception:
-            return jsonify({'error':'Review could not confirm the result. Refresh and check for a saved job before retrying.'}),503
+        except Exception as exc:
+            app.logger.warning('Manual Review save interrupted (%s, status %s)', type(exc).__name__, getattr(exc, 'code', 'unknown'))
+            return jsonify({'error':'The review could not finish saving. Retry this review to resume the same job and its remaining files.'}),503

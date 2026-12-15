@@ -239,19 +239,40 @@ def validate_route(route):
         raise ThreadReview('Original recipients include a no-reply address; office review required.')
     return {**route,'to':to,'cc':cc}
 
+def email_archive(name):
+    return bool(re.fullmatch(r'Email-[a-f0-9]{20}\.eml\.zip', str(name), re.I))
+
+
+def routing_source(store, sid, attachment):
+    raw, _, _ = store.download_attachment(sid, attachment['id'])
+    if not email_archive(attachment.get('name')):
+        return from_mime(raw)
+    import io, zipfile
+    limit = 256 * 1024
+    with zipfile.ZipFile(io.BytesIO(raw)) as bundle, bundle.open(attachment['name'][:-4]) as source:
+        headers = bytearray()
+        while len(headers) < limit:
+            line = source.readline(limit - len(headers))
+            if not line:
+                break
+            headers.extend(line)
+            if line in (b'\r\n', b'\n'):
+                return from_mime(bytes(headers))
+    raise ThreadReview('The archived source email headers could not be verified.')
+
+
 def resolve_thread(store,token,e,prefer_customer=False):
     sid=int(e['sheetId']);rid=int(e['rowId'])
-    files=[a for a in store.list_row_attachments(sid,rid) if str(a.get('name','')).lower().endswith('.eml')]
+    files=[a for a in store.list_row_attachments(sid,rid) if (str(a.get('name','')).lower().endswith('.eml') or email_archive(a.get('name')))]
     files.sort(key=lambda a:(a.get('createdAt',''),str(a.get('id',''))),reverse=True)
     if not files:raise ThreadReview('No original email is attached. Office must link the correct thread.')
     # A later internal forward must not hide the actual incoming customer chain.
     for attachment in files if prefer_customer else []:
-        raw,_,_=store.download_attachment(sid,attachment['id'])
-        candidate=from_mime(raw)
+        candidate = routing_source(store, sid, attachment)
         if (any(not a.endswith('@firstdigitalsc.com') for a in candidate['from'])
                 and any(a.endswith('@firstdigitalsc.com') for a in candidate['to']+candidate['cc'])):
             return validate_route(candidate)
-    raw,_,_=store.download_attachment(sid,files[0]['id']);source=from_mime(raw)
+    source = routing_source(store, sid, files[0])
     if external(source):return validate_route(source)
     # Forwarded mail addressed only to the shared inbox is not the customer chain.
     # Follow exact Message-ID references in the forwarding employee's mailbox.

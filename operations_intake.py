@@ -19,6 +19,10 @@ import io
 import zipfile
 import base64
 import itertools
+import secrets
+import tempfile
+from pathlib import Path, PurePosixPath
+from smartsheet_api import BASE_URL, INTEGRATION_SOURCE
 from datetime import date, datetime, timedelta, timezone
 import graph_import as graph
 import intake_formats as formats
@@ -544,7 +548,8 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
     with JOB_WRITE_GUARD:
         market, sid, row, jobtype, closed = save_job_row(store, message, item, key, state, db, retry_db)
     if '_review_target' in item:
-        state['attachment_followup'] = capture_review_files(store, token, message, sid, row['id'], attachments, key)
+        state['attachment_followup'] = capture_review_files(
+            store, token, message, sid, row['id'], attachments, key, stream=item.get('_review_stream', False))
     else:
         capture_email_files(store, token, message, sid, row['id'], attachments, key)
     if jobtype=='Project' and market!='History' and not closed:
@@ -741,11 +746,107 @@ class SourceAttachmentIssue(ValueError):
     """An attachment cannot be extracted after retaining the original email."""
 
 
-def capture_review_files(store, token, message, sid, row_id, attachments, key):
+REVIEW_STREAM_THRESHOLD = 8 * 1024 * 1024
+ATTACHMENT_LIMIT = 30_000_000
+TRANSFER_LIMIT = 150 * 1024 * 1024
+
+
+def review_attachment_inputs(token, message_id):
+    metadata = graph.list_attachment_metadata(token, message_id)
+    if sum(int(file.get('size') or 0) for file in metadata) >= REVIEW_STREAM_THRESHOLD:
+        return metadata, True
+    return graph.list_attachments(token, message_id, inline_content=False), False
+
+
+def review_source_names(key):
+    name = 'Email-' + key[:20] + '.eml'
+    return {name, name + '.zip'}
+
+
+def download_source(url, token, path):
+    request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
+    with urllib.request.urlopen(request, timeout=90) as response, path.open('wb') as output:
+        remaining = TRANSFER_LIMIT
+        while chunk := response.read(256 * 1024):
+            remaining -= len(chunk)
+            if remaining < 0:
+                break
+            output.write(chunk)
+    if remaining < 0 or path.stat().st_size == 0:
+        raise ValueError('A source file is empty or exceeds the review transfer limit. The original remains in Outlook.')
+
+
+def upload_source(store, sid, rid, path, name, mime_type):
+    size = path.stat().st_size
+    if size >= ATTACHMENT_LIMIT:
+        raise ValueError(f'{name} exceeds the Smartsheet upload limit. The original remains in Outlook.')
+    boundary = secrets.token_hex(16)
+    prefix = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+              f'Content-Type: {mime_type}\r\n\r\n').encode()
+    suffix = f'\r\n--{boundary}--\r\n'.encode()
+    headers = {'Authorization': 'Bearer ' + store.token, 'Accept': 'application/json',
+               'Content-Type': 'multipart/form-data; boundary=' + boundary,
+               'Content-Length': str(len(prefix) + size + len(suffix)),
+               'smartsheet-integration-source': INTEGRATION_SOURCE}
+    url = f'{BASE_URL}/sheets/{sid}/rows/{rid}/attachments'
+    with path.open('rb') as source:
+        body = itertools.chain([prefix], iter(lambda: source.read(256 * 1024), b''), [suffix])
+        request = urllib.request.Request(url, data=body, headers=headers, method='POST')
+        with urllib.request.urlopen(request, timeout=90) as response:
+            response.read()
+    store.invalidate(f'sheet:{sid}')
+
+
+def capture_large_review(store, token, message, sid, rid, metadata, key):
+    root = (graph.GRAPH_ROOT + '/users/' + urllib.parse.quote(graph.mailbox(), safe='') +
+            '/messages/' + urllib.parse.quote(message['id'], safe=''))
+    original = 'Email-' + key[:20] + '.eml'
+    archive = original + '.zip'
+    saved = {file['name'] for file in store.list_row_attachments(sid, rid)}
+    followup = []
+    with tempfile.TemporaryDirectory(prefix='graycliff-review-') as directory:
+        path = Path(directory) / 'source'
+        compressed = Path(directory) / 'source.zip'
+        if not {original, archive} & saved:
+            download_source(root + '/$value', token, path)
+            with zipfile.ZipFile(compressed, 'w', zipfile.ZIP_DEFLATED) as bundle:
+                bundle.write(path, original)
+            upload_source(store, sid, rid, compressed, archive, 'application/zip')
+            compressed.unlink()
+        for attachment in metadata:
+            kind = attachment.get('@odata.type')
+            if kind != '#microsoft.graph.fileAttachment':
+                followup.append('A linked or embedded attachment is retained in the original email.')
+                continue
+            name = PurePosixPath(str(attachment.get('name') or 'attachment').replace('\\', '/')).name
+            name = re.sub(r'[\x00-\x1f\x7f"]', '_', name)
+            mime = str(attachment.get('contentType') or 'application/octet-stream')
+            if not re.fullmatch(r'[\w.+-]+/[\w.+-]+', mime):
+                mime = 'application/octet-stream'
+            aid = urllib.parse.quote(attachment['id'], safe='')
+            download_source(root + '/attachments/' + aid + '/$value', token, path)
+            with path.open('rb') as source:
+                digest = hashlib.file_digest(source, 'sha256').hexdigest()
+            if mime.lower().startswith('image/') and (digest in SIGNATURE_IMAGE_HASHES or SIGNATURE_ASSET_NAME.fullmatch(name)):
+                continue
+            stem, extension = os.path.splitext(name)
+            label = stem[:110] + '-' + digest[:10] + extension
+            if path.stat().st_size >= ATTACHMENT_LIMIT:
+                followup.append(f'{name} exceeds the individual Smartsheet file limit and is retained in the original email.')
+                continue
+            if label not in saved:
+                upload_source(store, sid, rid, path, label, mime)
+                saved.add(label)
+    return ' '.join(dict.fromkeys(followup))[:700]
+
+
+def capture_review_files(store, token, message, sid, row_id, attachments, key, stream=False):
+    if stream:
+        return capture_large_review(store, token, message, sid, row_id, attachments, key)
     try:
         capture_email_files(store, token, message, sid, row_id, attachments, key)
     except SourceAttachmentIssue as exc:
-        if not any(a.get('name') == 'Email-'+key[:20]+'.eml' for a in store.list_row_attachments(sid, row_id)):
+        if not any(a.get('name') in review_source_names(key) for a in store.list_row_attachments(sid, row_id)):
             raise
         return str(exc)
     return ''
@@ -893,8 +994,7 @@ def retained_import(store,key,jobkey):
     sheet=store.get_sheet(sid,force=True)
     matches=[row for row in sheet.get('rows',[]) if str(row['id'])==rid]
     if len(matches)!=1:return False
-    name='Email-'+key[:20]+'.eml'
-    return any(a.get('name')==name for a in store.list_row_attachments(sid,matches[0]['id']))
+    return any(a.get('name') in review_source_names(key) for a in store.list_row_attachments(sid,matches[0]['id']))
 
 
 def reconcile_confirmed_import(store, ledger_id, values):
