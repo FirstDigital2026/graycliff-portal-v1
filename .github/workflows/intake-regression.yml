@@ -343,4 +343,73 @@ jobs:
               else:
                   raise AssertionError('A matching TWSC design must not override a conflicting customer')
           print('Passed: legacy TWSC design plus matching market-fill-in PO; mismatch and scope guards')
+          import json
+          from datetime import datetime, timedelta, timezone
+          from email import policy
+          from email.parser import BytesParser
+          import intake_receipt as receipt
+          import mail_automation as receipt_mail
+          
+          sender='coordinator@graycliffent.com'
+          recipient='operations@firstdigitalsc.com'
+          cc_address='office@graycliffent.com'
+          area=intake.AREA['Columbia']
+          approved=[]
+          originals={}
+          ops_rows=[]
+          ledger_rows=[]
+          rc=sqlite3.connect(':memory:')
+          rc.row_factory=sqlite3.Row
+          rc.execute('CREATE TABLE operations_mail (message_key TEXT PRIMARY KEY,job_key TEXT,state TEXT)')
+          receipt_mail.initialize(lambda:rc)
+          rc.execute("INSERT OR REPLACE INTO mail_bridge_meta VALUES('live_after','2000-01-01T00:00:00+00:00')")
+          for rid in range(91,94):
+              mid=f'<original-{rid}@graycliffent.com>'
+              source=hashlib.sha256(mid.encode()).hexdigest()
+              job=f'columbia:{rid}'
+              approved.append({'jobKey':job,'messageKey':source,'to':[sender,recipient],'cc':[cc_address]})
+              originals[rid]=(
+                  f'From: {sender}\r\nTo: graycliffjobs@firstdigitalsc.com, {recipient}\r\nCc: {cc_address}\r\n'
+                  f'Subject: Fixture job {rid}\r\nMessage-ID: {mid}\r\n\r\nBody'
+              ).encode()
+              ops_rows.append({'id':rid,'cells':[{'columnId':1,'value':source},{'columnId':2,'value':f'Fixture site {rid}'}]})
+              ledger_rows.append({'cells':[{'columnId':1,'value':source},{'columnId':2,'value':'Imported'},{'columnId':3,'value':job}]})
+              rc.execute('INSERT INTO operations_mail VALUES (?,?,?)',(source,job,'Imported'))
+          rc.commit()
+          class ReceiptStore:
+              def get_sheet(self, sid, force=False):
+                  assert sid==area
+                  return {'columns':[{'id':1,'title':'Portal Intake Key'},{'id':2,'title':'Task Name'}],'rows':ops_rows}
+              def list_row_attachments(self,sid,rid):
+                  return [{'id':int(rid),'name':'Email-'+approved[int(rid)-91]['messageKey'][:20]+'.eml'}]
+              def download_attachment(self,sid,aid):
+                  return originals[int(aid)],'original.eml','message/rfc822'
+          test_ledger={'columns':[{'id':1,'title':'Message Key'},{'id':2,'title':'State'},{'id':3,'title':'Job Key'}],'rows':ledger_rows}
+          selection={'expiresAt':(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat(),'sender':sender,'jobs':approved}
+          wrong=selection|{'jobs':approved[:2]+[approved[2]|{'cc':['wrong@graycliffent.com']}]}
+          sent=[]
+          def transport(method,url,**kw):
+              assert kw['token']=='fake-token'
+              if method=='GET':
+                  assert '/mailFolders/sentitems/messages?' in url
+                  return {'value':[]}
+              assert method=='POST' and url.endswith('/sendMail')
+              sent.append(BytesParser(policy=policy.default).parsebytes(base64.b64decode(kw['body'])))
+          with patch.object(receipt.graph,'_request',side_effect=transport):
+              try:
+                  receipt.recover_selected(ReceiptStore(),lambda:rc,'fake-token',test_ledger,json.dumps(wrong))
+              except ValueError as exc:
+                  assert 'approved recipients do not match' in str(exc),exc
+              else:
+                  raise AssertionError('Changed recipients accepted')
+              assert not sent and rc.execute('SELECT count(*) FROM intake_receipts').fetchone()[0]==0
+              result=receipt.recover_selected(ReceiptStore(),lambda:rc,'fake-token',test_ledger,json.dumps(selection))
+              assert list(result.values())==['ACCEPTED']*3 and len(sent)==3, result
+              assert [str(m['In-Reply-To']) for m in sent]==[f'<original-{i}@graycliffent.com>' for i in range(91,94)]
+              for m in sent:
+                  assert receipt_mail.addresses(m['To'])==[sender,recipient] and receipt_mail.addresses(m['Cc'])==[cc_address]
+                  assert 'received this job and added it to our work queue' in m.get_body(preferencelist=('plain',)).get_content()
+              assert receipt.recover_selected(ReceiptStore(),lambda:rc,'fake-token',test_ledger,json.dumps(selection))==result
+              assert len(sent)==3,'Second run sent duplicates'
+          print('Passed: scoped receipt recovery validates all recipients before sending; exact template/threads and idempotence')
           PY

@@ -1272,6 +1272,9 @@ def run(store, db):
         review = graph.ensure_mail_folder(token,'Manual Review')
         failed = graph.ensure_mail_folder(token,'Import Failed')
         ledger=store.get_sheet(sid,force=True)
+        if os.getenv('GRAYCLIFF_RECEIPT_RECOVERY','').strip():
+            from intake_receipt import run_configured_recovery
+            run_configured_recovery(store,db,token,ledger)
         for row in ledger.get('rows', []):
             reconcile_confirmed_import(store, sid, vals(ledger, row))
         seed_imported_threads(store,token,imported,db)
