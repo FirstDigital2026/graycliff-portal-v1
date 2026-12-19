@@ -52,6 +52,36 @@ class UpdatePolicyTests(unittest.TestCase):
         for action,committed in [('status',False),('reassignment',True),('planning',True),('claim',True)]:
             e=self.event('Outage','Working');e.update(action=action,committed=committed);self.assertFalse(m.eligible(e));self.queue(e);m.dispatch(self.db,e['eventId'],self.store);self.assertEqual(self.state(e),'NOT_REQUIRED')
         self.sent.assert_not_called()
+    def test_completion_transport_adds_office_copies_without_rewriting_thread_or_saved_draft(self):
+        import base64
+        from email import policy
+        from email.parser import BytesParser
+        thomas='thomas.bramlette@firstdigitalsc.com'
+        jason='jason.mosqueda@firstdigitalsc.com'
+        for status, to, cc, want_cc in (
+            ('Field complete',['recipient@example.com'],['originalCc@example.com'],['originalCc@example.com',thomas,jason]),
+            ('Field complete',['recipient@example.com',thomas.upper()],['originalCc@example.com',jason],['originalCc@example.com',jason]),
+            ('Working',['recipient@example.com'],['originalCc@example.com'],['originalCc@example.com']),
+        ):
+            # Use an independent job key per case to avoid the duplicate-send guard.
+            e=self.event('Outage',status)
+            e['jobKey']=f"florence:{e['seq']}"
+            self.queue(e)
+            with self.db() as connection:
+                row=connection.execute('SELECT draft FROM mail_event_outbox WHERE event_id=?',(e['eventId'],)).fetchone()
+                draft=json.loads(row['draft'])
+                draft.update(to=to,cc=cc)
+                connection.execute('UPDATE mail_event_outbox SET draft=? WHERE event_id=?',(json.dumps(draft),e['eventId']))
+            m.dispatch(self.db,e['eventId'],self.store)
+            self.assertEqual(self.state(e),'ACCEPTED')
+            mime=BytesParser(policy=policy.default).parsebytes(base64.b64decode(self.sent.call_args.kwargs['body']))
+            self.assertEqual([a.addr_spec for a in mime['To'].addresses],to)
+            self.assertEqual([a.addr_spec for a in mime['Cc'].addresses],want_cc)
+            self.assertEqual(str(mime['In-Reply-To']),'<fixture@example.com>')
+            with self.db() as connection:
+                saved=connection.execute('SELECT draft FROM mail_event_outbox WHERE event_id=?',(e['eventId'],)).fetchone()
+                self.assertEqual(json.loads(saved['draft'])['cc'],cc)
+
     def test_reopened_nonoutage_completion_is_held(self):
         e=self.event('Standard','Field complete');self.store.kind='Standard';self.store.status='In Progress';self.queue(e);m.dispatch(self.db,e['eventId'],self.store);self.assertEqual(self.state(e),'SUPERSEDED');self.sent.assert_not_called()
     def test_job_identity_billing_and_missing_row_guards_still_hold(self):
