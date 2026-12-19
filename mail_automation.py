@@ -19,6 +19,7 @@ import completion_photos
 SEND_ARMED = True  # User approved activation; the database policy is also required.
 OWNER_SERVICE = 'srv-d9p0jflbedkc73ds5tn0'
 SENDER = 'graycliffjobs@firstdigitalsc.com'
+COMPLETION_OFFICE_CC = ('thomas.bramlette@firstdigitalsc.com', 'jason.mosqueda@firstdigitalsc.com')
 ROOT = 'https://firstdigitalsc.com/wp-json'
 LOGO = 'https://firstdigitalsc.com/wp-content/uploads/2026/07/cropped-cropped-FirstDigital_Tagline_Clean_Fixed_WhiteBG.jpg'
 GUARD = threading.Lock()
@@ -436,6 +437,10 @@ def dispatch(db,event_id,store=None):
             # Repeated saves of identical completion content must not resend a
             # ZIP. A reopened job or changed findings/photos remains a new update.
             if suppress_delivered_completion(c,row):return
+            # Keep the original route in the saved draft for duplicate detection.
+            # Add the office copies to the outgoing message only, including retries.
+            present = {address.casefold() for address in draft['to'] + draft['cc']}
+            draft['cc'] = draft['cc'] + [address for address in COMPLETION_OFFICE_CC if address.casefold() not in present]
         transport=base64.b64encode(mime_message(draft))
         import billing_transport
         large_files=[]
