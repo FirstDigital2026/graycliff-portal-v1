@@ -23,6 +23,7 @@ import secrets
 import tempfile
 from pathlib import Path, PurePosixPath
 from smartsheet_api import BASE_URL, INTEGRATION_SOURCE
+from pypdf import PdfReader
 from datetime import date, datetime, timedelta, timezone
 import graph_import as graph
 import intake_formats as formats
@@ -105,13 +106,85 @@ def category_for_subject(subject):
     return 'Standard'
 
 
+SPECTRUM_SCOPE_HOLD = 'Spectrum work scope is not established. Office review required before creating a job.'
+# Known Spectrum logo image from the electronically generated Spectrum work-order
+# template. This identifies artwork; it is not an authentication credential.
+SPECTRUM_WORK_ORDER_LOGO = '9e39471d191fb62cae1444a49d8de42af400ea092587c2922683960760b6fc4c'
+SPECTRUM_FORM_IDS = re.compile(r'(?im)^ *PRISM[ \t]+ID[ \t]*:[ \t]*(\d{7,12})[ \t]+Work[ \t]+Order[ \t]*#[ \t]*:[ \t]*(\d{6,12})\b')
+
+
+def spectrum_branded_order(message, attachments, documents):
+    """Recognize a direct Graycliff work order with a verified image-only logo."""
+    sender = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').strip().lower()
+    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', sender):
+        return False
+    subject = str(message.get('subject') or '')
+    pid = re.match(r'(?i)^\s*(?:\[EXTERNAL\]\s*)?(?:(?:PID|PRISM(?:[ \t]+ID)?)[ \t]*[:#-]?[ \t]*)?(\d{7,12})\b', subject)
+    if not pid:
+        return False
+    # Do not approve an ambiguous package or borrow a logo from a separate map.
+    ids = {m.groups() for _, content in documents for m in SPECTRUM_FORM_IDS.finditer(content)}
+    if len(ids) != 1 or next(iter(ids))[0] != pid[1]:
+        return False
+    for attachment in attachments:
+        name = str(attachment.get('name') or '')
+        if attachment.get('isInline') or not name.lower().endswith('.pdf'):
+            continue
+        if not attachment.get('contentBytes') or len(attachment['contentBytes']) > 4_000_000:
+            continue
+        decoded = graph.attachment_bytes(attachment)
+        if not decoded or not decoded[2].startswith(b'%PDF-'):
+            continue
+        try:
+            pdf = PdfReader(io.BytesIO(decoded[2]))
+            if len(pdf.pages) != 1:
+                continue
+            page = pdf.pages[0]
+            form = page.extract_text(extraction_mode='layout') or ''
+            if {m.groups() for m in SPECTRUM_FORM_IDS.finditer(form)} != ids:
+                continue
+            if not all(re.search(pattern, form, re.I | re.M) for pattern in (
+                r'^[ \t]*WORK ORDER[ \t]*$',
+                r'^[ \t]*Vendor Name:[ \t]*Graycliff Enterprise(?: Solutions(?:,?[ \t]+LLC)?)?[ \t]+Issued By:[ \t]*\S',
+                r'\bJob Address[ \t]+Site Contact Name\b',
+                r'^[ \t]*Work Order Details:',
+            )):
+                continue
+            contents = page.get_contents()
+            xobjects = page['/Resources']['/XObject']
+            if contents is None:
+                continue
+            # Require the known logo to be drawn on the form itself. Only hash
+            # the known-size, directly embedded JPEG stream; never OCR arbitrary PDFs.
+            for operands, operator in contents.operations:
+                if operator != b'Do' or len(operands) != 1 or operands[0] not in xobjects:
+                    continue
+                image = xobjects[operands[0]].get_object()
+                if (image.get('/Subtype') == '/Image' and image.get('/Filter') == '/DCTDecode'
+                    and image.get('/Width') == 360 and image.get('/Height') == 80
+                    and image.get('/Length', 0) <= 32_768):
+                    raw = image.get_data()
+                    if len(raw) == 15_648 and hashlib.sha256(raw).hexdigest() == SPECTRUM_WORK_ORDER_LOGO:
+                        return True
+        except Exception:
+            # A malformed/unsupported PDF must not turn the scope check into an import failure.
+            continue
+    return False
+
+
 def spectrum_scope(message, attachments):
     """A Graycliff sender alone does not establish the customer's work scope."""
-    text = str(message.get('subject', ''))+'\n'+graph._plain_text((message.get('body') or {}).get('content', ''))
-    text += '\n'+'\n'.join(content for _,content in graph._candidate_document_texts(attachments))
+    subject = str(message.get('subject', ''))
+    body = graph._plain_text((message.get('body') or {}).get('content', ''))
+    documents = graph._candidate_document_texts(attachments)
+    text = subject+'\n'+body+'\n'+'\n'.join(content for _,content in documents)
     if re.search(r'\b(?:Lumos|Kinetic|SEGRA|SEFH\s*\d+|Lewisville)\b', text, re.I):
         raise ValueError('Outside or mixed Spectrum scope (Lumos/Kinetic/SEGRA). Office review required; no operational job changed.')
-    return bool(re.search(r'\bSpectrum\b|@(?:[a-z0-9.-]+\.)?charter\.com\b', text, re.I)) or formats.trusted_no_light(message,graph._plain_text((message.get('body') or {}).get('content','')))
+    return (
+        bool(re.search(r'\bSpectrum\b|@(?:[a-z0-9.-]+\.)?charter\.com\b', text, re.I))
+        or formats.trusted_no_light(message, body)
+        or spectrum_branded_order(message, attachments, documents)
+    )
 
 
 def category_for_message(subject, body):
@@ -1078,6 +1151,23 @@ def move_intake_message(token, message_id, destination, stats):
         stats['mailMoveDeferred'] = stats.get('mailMoveDeferred', 0) + 1
 
 
+def spectrum_scope_recovery_keys(ledger):
+    """Only manual Inbox requeues of this particular old recognition hold qualify."""
+    return {
+        str(v.get('Message Key'))
+        for row in ledger.get('rows', [])
+        if (v := vals(ledger, row)).get('State') == 'Needs review'
+        and v.get('Detail') == SPECTRUM_SCOPE_HOLD
+    }
+
+
+def save_intake_delivery(store, db, token, message, item, attachments, key, stats, recovered_replay):
+    # A source recovered after office review must never send a late receipt.
+    if recovered_replay:
+        return save_message(store, token, message, item, attachments, key, stats, retry_db=db)
+    return save_message(store, token, message, item, attachments, key, stats, db=db)
+
+
 def run(store, db):
     # Three historical services use this repository. Only one may consume Inbox.
     if os.getenv('RENDER_SERVICE_ID','') != 'srv-d9p0jflbedkc73ds5tn0':
@@ -1102,6 +1192,7 @@ def run(store, db):
         ledger=store.get_sheet(sid,force=True)
         reconciled=reconcile_terminal_receipts(store,db,sid,ledger)
         holds={str(v.get('Message Key')):v for row in ledger.get('rows',[]) if (v:=vals(ledger,row)).get('State')=='Needs review' and str(v.get('Message Key')) not in reconciled and str(v.get('Detail','')).startswith(('Incident email contains multiple possible sites.', 'NTP completion date is missing.', 'Email format needs review: no reliable PID, NTP, CRQ or outage subject.', 'Area or job location is missing.'))}
+        scope_recovery_keys = spectrum_scope_recovery_keys(ledger)
         retry_keys = set()
         if holds or messages:
             with db() as connection:
@@ -1192,19 +1283,17 @@ def run(store, db):
                     item = message_item(store,message,attachments)
                     phase='saving job and source files'
                     # Do not send late acknowledgments for recovered holds.
-                    if key in retry_keys:
-                        jobkey = save_message(store, token, message, item, attachments, key, stats, retry_db=db)
-                    else:
-                        jobkey = save_message(store, token, message, item, attachments, key, stats, db=db)
+                    recovered_replay = key in retry_keys or key in scope_recovery_keys
+                    jobkey = save_intake_delivery(store, db, token, message, item, attachments, key, stats, recovered_replay)
                     phase='confirming import'
-                    phone=notify_import_assignment(store,jobkey,key)
+                    phone = None if key in scope_recovery_keys else notify_import_assignment(store,jobkey,key)
                     detail='Job and original email saved; existing field status preserved.'
                     if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
                     if phone:detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
                     audit(store,sid,key,State='Imported',Detail=detail,**{'Job Key':jobkey})
                     with db() as connection:
                         connection.execute('INSERT OR REPLACE INTO operations_mail VALUES (?,?,?)',(key,jobkey,'Imported'))
-                        if key in retry_keys:
+                        if recovered_replay:
                             connection.execute('UPDATE portal_intake_review SET job_key=? WHERE message_key=?',(jobkey,key))
                     move_intake_message(token, message['id'], imported, stats)
                 except ValueError as exc:
