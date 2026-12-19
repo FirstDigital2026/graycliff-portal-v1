@@ -41,7 +41,7 @@ FLORENCE_CITIES = {
 COLUMBIA_CITIES = {
     "columbia", "lexington", "west columbia", "cayce", "irmo", "chapin",
     "blythewood", "lugoff", "elgin", "camden", "hopkins", "gaston",
-    "pelion", "swansea", "newberry", "salley", "winnsboro",
+    "pelion", "swansea", "newberry", "salley", "winnsboro", "graniteville",
 }
 
 

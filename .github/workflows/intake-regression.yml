@@ -39,7 +39,7 @@ jobs:
           conn.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)', (key, 'office', 1, ''))
           store = Mock()
           store.list_row_attachments.return_value = [{'name': 'Email-' + key[:20] + '.eml'}]
-          with patch.object(review, 'records', return_value=(1, [{'Message Key': key, 'State': 'Needs review'}])), patch.object(review, 'find_message', return_value={'id': 'email', 'subject': subject}), patch.object(review, 'saved_review_job', return_value='florence:42'), patch.object(review.graph, 'access_token', return_value='mock'), patch.object(review.graph, 'list_attachments', return_value=[]), patch.object(review.graph, 'ensure_mail_folder', return_value='mock-folder'), patch.object(review.graph, 'move_message'), patch.object(intake, 'audit'), patch.object(intake, 'retained_import', return_value=True), patch.object(intake, 'capture_email_files') as capture, patch.object(intake, 'save_message') as save:
+          with patch.object(review, 'records', return_value=(1, [{'Message Key': key, 'State': 'Needs review'}])), patch.object(review, 'find_message', return_value={'id': 'email', 'subject': subject}), patch.object(review, 'saved_review_job', return_value='florence:42'), patch.object(review.graph, 'access_token', return_value='mock'), patch.object(review.graph, 'list_attachment_metadata', return_value=[]), patch.object(review.graph, 'list_attachments', return_value=[]), patch.object(review.graph, 'ensure_mail_folder', return_value='mock-folder'), patch.object(review.graph, 'move_message'), patch.object(intake, 'audit'), patch.object(intake, 'retained_import', return_value=True), patch.object(intake, 'capture_email_files') as capture, patch.object(intake, 'save_message') as save:
               with intake.message_guard(other):
                   result = review.handle(store, lambda: conn, payload)
               assert result['jobKey'] == 'florence:42', result
@@ -101,7 +101,7 @@ jobs:
                   raise TimeoutError('simulated interrupted attachment upload')
               stats['attachment_followup'] = 'ZIP needs a password'
               return 'florence:42'
-          with patch.object(review, 'records', return_value=(1, [{'Message Key': key, 'State': 'Needs review'}])), patch.object(review, 'find_message', return_value={'id': 'email', 'subject': subject}), patch.object(review, 'saved_review_job', return_value=''), patch.object(review.graph, 'access_token', return_value='mock'), patch.object(review.graph, 'list_attachments', return_value=[]), patch.object(review.graph, 'ensure_mail_folder', return_value='mock-folder'), patch.object(review.graph, 'move_message'), patch.object(intake, 'thread_match', return_value=None), patch.object(intake, 'locate', return_value=('Florence', 1, {'id': 42}, {})), patch.object(intake, 'audit'), patch.object(intake, 'write') as write, patch.object(intake, 'save_message', side_effect=interrupted_link) as save:
+          with patch.object(review, 'records', return_value=(1, [{'Message Key': key, 'State': 'Needs review'}])), patch.object(review, 'find_message', return_value={'id': 'email', 'subject': subject}), patch.object(review, 'saved_review_job', return_value=''), patch.object(review.graph, 'access_token', return_value='mock'), patch.object(review.graph, 'list_attachment_metadata', return_value=[]), patch.object(review.graph, 'list_attachments', return_value=[]), patch.object(review.graph, 'ensure_mail_folder', return_value='mock-folder'), patch.object(review.graph, 'move_message'), patch.object(intake, 'thread_match', return_value=None), patch.object(intake, 'locate', return_value=('Florence', 1, {'id': 42}, {})), patch.object(intake, 'audit'), patch.object(intake, 'write') as write, patch.object(intake, 'save_message', side_effect=interrupted_link) as save:
               try:
                   review.handle(store, lambda: conn, dict(payload, target='florence:42'))
               except TimeoutError:
@@ -295,4 +295,52 @@ jobs:
               imported_key = hashlib.sha256(b'move-1').hexdigest()
               assert conn.execute('SELECT state FROM operations_mail WHERE message_key=?', (imported_key,)).fetchone()[0] == 'Imported'
           print('Passed: older Inbox messages, bounded source lookup, exact cross-thread incident replies, and isolated Graph move failures')
+          import base64
+          import pymupdf
+          prism = '9000010'
+          site = '999 Example Cypress Run'
+          header = 'Job Name        Job Address                              Site Contact Name'
+          row = 'Demo project'.ljust(header.index('Job Address')) + (site + '  Graniteville SC').ljust(header.index('Site Contact Name')-header.index('Job Address'))
+          po = '\n'.join((
+              '              PURCHASE ORDER',
+              'PRISM ID: 9000010        Work Order #: 3000010',
+              'PO #: 4500000010         PO Amount: 1.00',
+              'Const Type: Market Fill-In     Const Coordinator: Example',
+              'Est. Completion: Jan 8, 2027',
+              'Vendor Name: Graycliff Enterprise Solution    Issued By: Example',
+              header, row, 'Work Order Details:',
+          ))
+          def design(node='7A123E', detail_node='7A123E', place='EXAMPLE CYPRESS RUN'):
+              with pymupdf.open() as pdf:
+                  for i, label in enumerate((node, detail_node)):
+                      page=pdf.new_page()
+                      prefix = place+'\n' if i == 0 else ''
+                      page.insert_text((70,70), prefix+prism+'\nAFTER\n'+label+'\nTWSC')
+                  return pdf.tobytes()
+          def pdf_attachment(name, raw):
+              return {'@odata.type':'#microsoft.graph.fileAttachment', 'name': name,
+                      'contentType':'application/pdf', 'contentBytes':base64.b64encode(raw).decode()}
+          po_attachment = pdf_attachment('Purchase Order.PDF', b'%PDF-synthetic')
+          design_attachment = pdf_attachment(prism+'_AFTER_FIBER.pdf', design())
+          m = {'subject': f'{prism} 999 Exmaple Cypress Run', 'body': {'content': 'Regards'},
+               'from': {'emailAddress': {'address': 'coordinator@graycliffent.com'}}}
+          package = [po_attachment, design_attachment]
+          with patch.object(intake.graph, '_candidate_document_texts', return_value=[('Purchase Order.PDF', po)]):
+              validated=intake.spectrum_market_fillin(m, package, [('Purchase Order.PDF', po)])
+              assert validated == {'pid':'9000010','wo':'3000010','address':site,
+                                   'city':'Graniteville','market':'Columbia','ntp_due':'2027-01-08'}, validated
+              assert intake.spectrum_scope(m, package)
+              assert not intake.spectrum_scope(m,[po_attachment])
+              assert not intake.spectrum_scope(m,[po_attachment, pdf_attachment(prism+'_AFTER_FIBER.pdf', design(detail_node='7A124E'))])
+              assert not intake.spectrum_scope(m,[po_attachment, pdf_attachment(prism+'_AFTER_FIBER.pdf', design(place='WRONG ROAD'))])
+              assert not intake.spectrum_scope(dict(m, subject='9000011 999 Exmaple Cypress Run'), package)
+              assert not intake.spectrum_scope(dict(m, subject=prism+' 998 Exmaple Cypress Run'), package)
+              assert not intake.spectrum_scope(dict(m, **{'from': {'emailAddress': {'address': 'fake@example.com'}}}), package)
+              try:
+                  intake.spectrum_scope(dict(m, body={'content':'Kinetic'}), package)
+              except ValueError as exc:
+                  assert 'Outside or mixed Spectrum scope' in str(exc)
+              else:
+                  raise AssertionError('A matching TWSC design must not override a conflicting customer')
+          print('Passed: legacy TWSC design plus matching market-fill-in PO; mismatch and scope guards')
           PY

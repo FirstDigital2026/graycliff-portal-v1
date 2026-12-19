@@ -172,11 +172,96 @@ def spectrum_branded_order(message, attachments, documents):
     return False
 
 
-def spectrum_scope(message, attachments):
+def spectrum_market_fillin(message, attachments, documents):
+    """Confirm a legacy work package from a matching PO and TWSC fiber design."""
+    sender = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').strip().lower()
+    subject = str(message.get('subject') or '')
+    match = re.match(r'(?i)^\s*(?:\[EXTERNAL\]\s*)?(?:(?:PID|PRISM(?:[ \t]+ID)?)[ \t]*[:#-]?[ \t]*)?(\d{7,12})[ \t]+(\d{1,6})\b', subject)
+    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', sender) or not match:
+        return None
+    ids = {m.groups() for _, content in documents for m in SPECTRUM_FORM_IDS.finditer(content)}
+    if len(ids) != 1 or next(iter(ids))[0] != match[1]:
+        return None
+    orders = []
+    for name, form in documents:
+        if not re.fullmatch(r'purchase[ _-]+order(?:[ _-]*\(\d+\))?\.pdf', name, re.I):
+            continue
+        if not all(re.search(pattern, form, re.I | re.M) for pattern in (
+            r'^[ \t]*PURCHASE ORDER[ \t]*$',
+            r'\bPO[ \t]*#:[ \t]*\d{7,12}\b',
+            r'\bConst Type:[ \t]*Market Fill-In[ \t]+Const Coordinator:[ \t]*\S',
+            r'\bVendor Name:[ \t]*Graycliff Enterprise Solutions?\b',
+            r'^[ \t]*Work Order Details:',
+        )):
+            continue
+        if {m.groups() for m in SPECTRUM_FORM_IDS.finditer(form)} != ids:
+            continue
+        dates = re.findall(r'(?im)\bEst\.[ \t]*Completion:[ \t]*([A-Z][a-z]{2,8}[ \t]+\d{1,2},[ \t]*\d{4}|\d{1,2}/\d{1,2}/\d{4})', form)
+        if len(dates) != 1:
+            continue
+        due = ''
+        for pattern in ('%b %d, %Y', '%B %d, %Y', '%m/%d/%Y'):
+            try:
+                due = datetime.strptime(dates[0], pattern).date().isoformat()
+                break
+            except ValueError:
+                pass
+        if not due:
+            continue
+        lines = form.splitlines()
+        for i, line in enumerate(lines):
+            if 'Job Address' not in line or 'Site Contact Name' not in line:
+                continue
+            left, right = line.index('Job Address'), line.index('Site Contact Name')
+            row = next((s[left:right].strip() for s in lines[i+1:i+4] if s[left:right].strip()), '')
+            market_fillin_street = r"(?:%s|\d{1,6} [A-Za-z0-9 .#'\-]+? Run)" % formats.STREET
+            location = re.fullmatch(r'('+market_fillin_street+r')[ ,]+([A-Za-z][A-Za-z .\x27-]{1,35})[ ,]+SC(?:[ ,]+\d{5})?', row, re.I)
+            if location and location[1].split()[0] == match[2]:
+                addr, city = location[1], location[2].strip().title()
+                market = graph._market_for(city, addr)
+                if market:
+                    orders.append(dict(pid=match[1], wo=next(iter(ids))[1], address=addr,
+                                       city=city, market=market, ntp_due=due))
+        if len(orders) > 1:
+            return None
+    if len(orders) != 1:
+        return None
+    order = orders[0]
+    maps = [a for a in attachments if not a.get('isInline') and
+            re.fullmatch(re.escape(match[1])+r'[_ -]AFTER[_ -]FIBER\.pdf', str(a.get('name') or ''), re.I)]
+    if len(maps) != 1 or not maps[0].get('contentBytes') or len(maps[0]['contentBytes']) > 12_000_000:
+        return None
+    decoded = graph.attachment_bytes(maps[0])
+    if not decoded or not decoded[2].startswith(b'%PDF-'):
+        return None
+    try:
+        # PyMuPDF preserves the rotated printed ID, node and TWSC title block.
+        import pymupdf
+        with pymupdf.open(stream=decoded[2], filetype='pdf') as design:
+            if not 2 <= design.page_count <= 40:
+                return None
+            cover, detail = (design[i].get_text() for i in (0, 1))
+        title_block = re.compile(
+            r'(?im)^[ \t]*'+re.escape(match[1])+r'[ \t]*\r?\n[ \t]*AFTER[ \t]*\r?\n[ \t]*(\d[A-Z]\d{1,3}E)[ \t]*\r?\n[ \t]*TWSC[ \t]*$')
+        a, b = title_block.search(cover), title_block.search(detail)
+        street = order['address'].split(maxsplit=1)[1]
+        if a and b and a[1].upper() == b[1].upper() and re.search(
+                r'(?im)^[ \t]*'+re.escape(street)+r'[ \t]*$', cover):
+            if re.search(r'\b(?:Lumos|Kinetic|SEGRA|SEFH\s*\d+|Lewisville)\b', cover+'\n'+detail, re.I):
+                raise ValueError('Outside or mixed Spectrum scope (Lumos/Kinetic/SEGRA). Office review required; no operational job changed.')
+            return order
+    except ValueError:
+        raise
+    except Exception:
+        pass
+    return None
+
+
+def spectrum_scope(message, attachments, fillin=None, documents=None):
     """A Graycliff sender alone does not establish the customer's work scope."""
     subject = str(message.get('subject', ''))
     body = graph._plain_text((message.get('body') or {}).get('content', ''))
-    documents = graph._candidate_document_texts(attachments)
+    documents = graph._candidate_document_texts(attachments) if documents is None else documents
     text = subject+'\n'+body+'\n'+'\n'.join(content for _,content in documents)
     if re.search(r'\b(?:Lumos|Kinetic|SEGRA|SEFH\s*\d+|Lewisville)\b', text, re.I):
         raise ValueError('Outside or mixed Spectrum scope (Lumos/Kinetic/SEGRA). Office review required; no operational job changed.')
@@ -184,6 +269,7 @@ def spectrum_scope(message, attachments):
         bool(re.search(r'\bSpectrum\b|@(?:[a-z0-9.-]+\.)?charter\.com\b', text, re.I))
         or formats.trusted_no_light(message, body)
         or spectrum_branded_order(message, attachments, documents)
+        or bool(spectrum_market_fillin(message, attachments, documents) if fillin is None else fillin)
     )
 
 
@@ -563,11 +649,15 @@ def reviewed_cutover_match(store, message):
 
 
 def message_item(store, message, attachments):
-    confirmed_scope = spectrum_scope(message, attachments)
+    documents = graph._candidate_document_texts(attachments)
+    fillin = spectrum_market_fillin(message, attachments, documents)
+    confirmed_scope = spectrum_scope(message, attachments, fillin=fillin or False, documents=documents)
     linked = thread_match(store,message)
     incident_target = None
     try:
         item = parse(message,attachments)
+        if fillin:
+            item.update(fillin)
     except ValueError as exc:
         if str(exc).startswith(('Incident email contains multiple possible sites.', 'Multiple explicit MST service sites.')):
             subject=str(message.get('subject',''))
