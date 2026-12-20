@@ -460,6 +460,9 @@ def body_dispatch(message):
         return None
     address, city = match['address'].strip(), match['city'].strip().title()
     market = formats.EXTRA_CITIES.get(city.lower()) or graph._market_for(city, '')
+    # Office-confirmed routing for these nodes only; other Bishopville work is not mapped.
+    if not market and city.casefold() == 'bishopville' and (match['node'] or '').upper() in {'2C17E', '2H17E'}:
+        market = 'Florence'
     if not market:
         raise ValueError(f'Body dispatch identified at {address}, {city}, SC, but the portal area is not mapped. Office review required.')
     # A terminal repair is not necessarily an outage. Preserve the normal
