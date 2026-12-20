@@ -43,6 +43,14 @@ class BodyDispatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no reliable PID'):
             intake.parse(message(forwarded(REQUEST)), [], allow_body_dispatch=False)
 
+    def test_confirmed_bishopville_nodes_only(self):
+        for node in ('2C17E', '2H17E'):
+            value = intake.parse(message(forwarded(
+                REQUEST.replace('2C17E', node).replace('Camden', 'Bishopville'))), [])
+            self.assertEqual('Florence', value['market'])
+        with self.assertRaisesRegex(ValueError, 'portal area is not mapped'):
+            intake.parse(message(forwarded(REQUEST.replace('2C17E', '2A11E').replace('Camden', 'Bishopville'))), [])
+
     def test_unmapped_town_requires_office_routing(self):
         with self.assertRaisesRegex(ValueError, 'portal area is not mapped'):
             intake.parse(message(forwarded(REQUEST.replace('Camden', 'Unmappedville'))), [])
