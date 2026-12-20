@@ -377,7 +377,100 @@ def ticketed_outage_site(subject, body):
     return next(iter(sites.values()), None)
 
 
-def parse(message, attachments):
+
+BODY_DISPATCH_FORMAT_HOLD = 'Email format needs review: no reliable PID, NTP, CRQ or outage subject.'
+BODY_DISPATCH_STOP = re.compile(
+    r"\b(?:cancel(?:led|ed|ation)?|disregard|stand\s+down|hold\s+off|on\s+hold|"
+    r"(?:do\s+not|don['’]t)\s+(?:send|dispatch|roll|replace|repair)|"
+    r"no\s+longer\s+(?:needed|required|down)|already\s+(?:repaired|replaced|restored)|"
+    r"(?:is|was|now)\s+restored|for\s+(?:reference|awareness)\s+only|"
+    r"(?:was|has been)\s+(?:completed|resolved)|pending\s+approval)\b", re.I,
+)
+BODY_DISPATCH_REQUEST = re.compile(
+    r"(?:^|[.!?]\s+|[,;]\s+)(?:please\s+)?(?:send|dispatch|roll)\s+(?:a\s+|the\s+|your\s+)?"
+    r"(?:fiber\s+)?splicer\s+to\s+(?:replace|repair|fix)\s+"
+    r"(?:(?:the|this|an?)\s+)?(?:(?:damaged|failed)\s+)?(?:OTE|MST|fiber\s+terminal)\s+"
+    r"(?:(?:in|on)\s+(?:node\s+)?(?P<node>\d[A-Z]\d{1,3}E)\s*[,;:]?\s+)?"
+    r"(?:at\s+)?(?P<address>"+formats.STREET+r")\.?[ \t]*,?[ \t]+"
+    r"(?P<city>[A-Za-z][A-Za-z .'-]{0,34}?),[ \t]*SC\b(?:[ \t]+\d{5}(?:-\d{4})?)?"
+    r"(?=[ \t]*(?:[.?!;\r\n]|$))", re.I,
+)
+
+
+def body_dispatch(message):
+    """Recognize one explicit current Spectrum terminal-repair handoff.
+
+    A generic forward is not itself a dispatch. Never search older quoted
+    requests for a match, borrow a location from a signature, or guess an area.
+    """
+    subject = str(message.get('subject') or '').strip()
+    forward = bool(re.match(r'^(?:\[EXTERNAL\]\s*)?(?:FW|FWD):', subject, re.I))
+    clean_subject = re.sub(r'^(?:(?:FW|FWD):\s*|\[EXTERNAL\]\s*)+', '', subject, flags=re.I).strip()
+    if not re.fullmatch(r'refer to construction|(?:fiber )?repair request|dispatch request|splicer request',
+                        clean_subject, re.I):
+        return None
+    address_of = lambda field: str(((message.get(field) or {}).get('emailAddress') or {}).get('address') or '').lower().strip()
+    origin = address_of('from')
+    if address_of('sender') and address_of('sender') != origin:
+        return None
+    payload = message.get('body') or {}
+    source = str(payload.get('content') or '')
+    if len(source) > 200_000 or BODY_DISPATCH_STOP.search(subject):
+        return None
+    if str(payload.get('contentType', '')).lower() == 'html':
+        source = graph._plain_text(re.sub(r'</(?:div|li|tr)>|<(?:hr|blockquote)\b[^>]*>',
+                                         '\n', source, flags=re.I))
+    source = source.replace('\u00a0', ' ').replace('\r\n', '\n')
+    # Outlook's first forwarded header. Later blocks can contain stale requests.
+    segments = re.split(r'(?im)^[ \t]*(?:>[ \t]*)?From[ \t]*:[ \t]*', source)
+    if forward:
+        if not re.fullmatch(r'[^@\s]+@graycliffent\.com', origin) or len(segments) < 2:
+            return None
+        if BODY_DISPATCH_STOP.search(segments[0]):
+            return None
+        header = re.match(
+            r'(?is)^(?P<author>[^\n]+)\n(?:[ \t]*\n|[ \t]*(?:Sent|Date):[^\n]*\n)*'
+            r'[ \t]*To[ \t]*:[ \t]*(?P<to>.*?)\n[ \t]*Subject[ \t]*:[ \t]*(?P<subject>[^\n]*)\n',
+            segments[1],
+        )
+        if not header or not re.search(r'\b[A-Z0-9._%+-]+@(?:spectrum|charter)\.com\b', header['author'], re.I):
+            return None
+        if not re.search(r'\b[A-Z0-9._%+-]+@graycliffent\.com\b', header['to'], re.I):
+            return None
+        if BODY_DISPATCH_STOP.search(header['subject']):
+            return None
+        request = segments[1][header.end():]
+    else:
+        if not re.fullmatch(r'[^@\s]+@(?:spectrum|charter)\.com', origin):
+            return None
+        request = segments[0]
+    # Stay in the current message, including when a client uses quoted lines
+    # rather than another Outlook forwarded header.
+    request = re.split(r'(?im)^[ \t]*(?:>|-{2,}\s*(?:Original|Forwarded) message|\* \* \*|On .+ wrote:)',
+                       request, maxsplit=1)[0]
+    if BODY_DISPATCH_STOP.search(request):
+        return None
+    normalized_request = re.sub(r'\s+', ' ', request).strip()
+    matches = list(BODY_DISPATCH_REQUEST.finditer(normalized_request))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    # Do not take the first site when a second address is stated in the same instruction.
+    if len({normalized_address(m.group()) for m in re.finditer(formats.STREET, normalized_request, re.I)}) != 1:
+        return None
+    address, city = match['address'].strip(), match['city'].strip().title()
+    market = formats.EXTRA_CITIES.get(city.lower()) or graph._market_for(city, '')
+    if not market:
+        raise ValueError(f'Body dispatch identified at {address}, {city}, SC, but the portal area is not mapped. Office review required.')
+    # A terminal repair is not necessarily an outage. Preserve the normal
+    # on-call path only when the current instruction expressly describes one.
+    kind = category_for_subject(normalized_request)
+    return {'pid':'', 'wo':'', 'address':address, 'city':city, 'market':market,
+            'ntp_due':'', 'type':'Outage' if kind == 'Outage' else 'Standard',
+            'subject':subject, 'body':source, 'incident_id':'', '_body_dispatch':True}
+
+
+def parse(message, attachments, *, allow_body_dispatch=True):
     subject = str(message.get('subject',''))
     body = graph._plain_text((message.get('body') or {}).get('content',''))
     ntp = graph.parse_recognized_ntp(message)
@@ -401,7 +494,11 @@ def parse(message, attachments):
     crq = category == 'CRQ'
     outage = category == 'Outage'
     if not ntp and not pid and not crq and not outage and not formats.PUSH.search(subject):
-        raise ValueError('Email format needs review: no reliable PID, NTP, CRQ or outage subject.')
+        if allow_body_dispatch:
+            dispatch = body_dispatch(message)
+            if dispatch:
+                return dispatch
+        raise ValueError(BODY_DISPATCH_FORMAT_HOLD)
     parsed = ntp or graph.ParsedNtp('',pid.group(1) if pid else '',subject)
     # A coordinator's signature address is never a job location.
     if ntp:
@@ -648,14 +745,14 @@ def reviewed_cutover_match(store, message):
     return market, AREA[market], row, old
 
 
-def message_item(store, message, attachments):
+def message_item(store, message, attachments, *, allow_body_dispatch=True):
     documents = graph._candidate_document_texts(attachments)
     fillin = spectrum_market_fillin(message, attachments, documents)
     confirmed_scope = spectrum_scope(message, attachments, fillin=fillin or False, documents=documents)
     linked = thread_match(store,message)
     incident_target = None
     try:
-        item = parse(message,attachments)
+        item = parse(message, attachments, allow_body_dispatch=allow_body_dispatch)
         if fillin:
             item.update(fillin)
     except ValueError as exc:
@@ -702,7 +799,7 @@ def message_item(store, message, attachments):
             item['_incident_reply_target'] = (incident_target[1], incident_target[2]['id'])
     # Replies may inherit the scope of one exact existing operational job.
     # New jobs require affirmative Spectrum evidence, not just a PID or city.
-    if not confirmed_scope and not linked and not locate(store,item):
+    if not confirmed_scope and not item.get('_body_dispatch') and not linked and not locate(store,item):
         raise ValueError('Spectrum work scope is not established. Office review required before creating a job.')
     item['email_deadline'] = email_deadlines.completion_deadline(message, item['body'])
     return item
@@ -745,6 +842,13 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     linked = thread_match(store,message)
     found = locate(store,item,linked)
     if linked:
+        if item.get('_body_dispatch'):
+            old = linked[3]
+            sites = {normalized_address(m.group()) for m in re.finditer(
+                formats.STREET, str(old.get('Task Name') or ''), re.I)}
+            if (normalized_address(item['address']) not in sites
+                    or str(old.get('City') or '').strip().casefold() != item['city'].casefold()):
+                raise ValueError('Body dispatch site conflicts with the job on this email chain. Office review required.')
         if found and (found[1],found[2]['id'])!=(linked[1],linked[2]['id']):
             raise ValueError('Reply identifiers conflict with the job linked to this chain. Office review required.')
         old=linked[3]
@@ -1373,7 +1477,8 @@ def run(store, db):
                         move_intake_message(token, message['id'], review if recap['state']=='Needs review' else imported, stats)
                         stats['recaps']=stats.get('recaps',0)+1
                         continue
-                    item = message_item(store,message,attachments)
+                    # New body-only dispatch support must not release historical holds or send late replies.
+                    item = message_item(store, message, attachments, allow_body_dispatch=key not in holds)
                     phase='saving job and source files'
                     # Do not send late acknowledgments for recovered holds.
                     recovered_replay = key in retry_keys or key in scope_recovery_keys
