@@ -190,8 +190,8 @@ def get_message_details(token: str, message_id: str) -> dict[str, Any]:
 def _attachment_page(result):
     if not isinstance(result, dict) or not isinstance(result.get('value'), list):
         raise GraphImportError('Attachment listing was not confirmed.')
-    if any(not isinstance(item, dict) or not item.get('id') for item in result['value']):
-        raise GraphImportError('An attachment listing entry has no confirmed identifier.')
+    if any(not isinstance(item, dict) or not (item.get('id') or item.get('name')) for item in result['value']):
+        raise GraphImportError('An attachment listing entry could not be confirmed.')
     continuation = result.get('@odata.nextLink') or ''
     if not isinstance(continuation, str):
         raise GraphImportError('Attachment pagination was not confirmed.')
@@ -223,9 +223,12 @@ def list_attachments(token: str, message_id: str, *, inline_content: bool = True
         for index, item in enumerate(items):
             if item.get('isInline') and str(item.get('contentType', '')).lower().startswith('image/'):
                 continue
+            if not item.get('id'):
+                raise GraphImportError('An attachment listing entry has no confirmed identifier.')
             aid = urllib.parse.quote(str(item['id']), safe='')
             data = _request('GET', f'{GRAPH_ROOT}/users/{user}/messages/{mid}/attachments/{aid}', token=token)
-            if not isinstance(data, dict) or data.get('id') != item['id']:
+            if (not isinstance(data, dict) or not (data.get('name') or data.get('@odata.type'))
+                    or (data.get('id') and data['id'] != item['id'])):
                 raise GraphImportError('An attachment response could not be confirmed.')
             items[index] = data
         return items

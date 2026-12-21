@@ -17,6 +17,7 @@ jobs:
       - name: Verify intake and interrupted review recovery
         run: |
           python -m unittest -v test_body_dispatch test_intake_pressure test_intake_reconciliation test_intake_review
+          python -m unittest -v test_intake_memory test_november_intake
           python - <<'PY'
           import sqlite3
           from unittest.mock import Mock, patch
