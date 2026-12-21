@@ -20,6 +20,29 @@ PRISM = re.compile(r'\bPRISM(?:[ \t]+ID)?[ \t:#-]*(\d{7,12})(?!\d)', re.I)
 CCR_PHASES = re.compile(r'\bCCR[ \t_-]*(?:PH(?:ASE)?[ \t_-]*)?(\d+)[ \t]*(?:&|AND|-)[ \t]*(\d+)\b', re.I)
 
 
+def _first_sheet_cells(book):
+    names = set(book.namelist())
+    inputs = {'xl/worksheets/sheet1.xml'} | ({'xl/sharedStrings.xml'} & names)
+    if not inputs <= names or sum(book.getinfo(name).file_size for name in inputs) > 2_000_000:
+        return {}
+    strings = []
+    if 'xl/sharedStrings.xml' in names:
+        strings = [''.join(entry.itertext()) for entry in ET.fromstring(book.read('xl/sharedStrings.xml'))]
+    cells = {}
+    for cell in ET.fromstring(book.read('xl/worksheets/sheet1.xml')).findall('.//{*}c'):
+        ref = cell.get('r')
+        if not ref or cell.find('{*}f') is not None:
+            continue
+        value = cell.findtext('{*}v', '')
+        if cell.get('t') == 's' and value:
+            value = strings[int(value)]
+        elif cell.get('t') == 'inlineStr':
+            element = cell.find('{*}is')
+            value = ''.join(element.itertext()) if element is not None else ''
+        cells[ref] = value.strip()
+    return cells
+
+
 def _worksheet_fields(raw):
     """Read the known Project Info sheet without loading images or executing Excel."""
     with zipfile.ZipFile(io.BytesIO(raw)) as book:
@@ -46,21 +69,7 @@ def _worksheet_fields(raw):
         path = links.get(first_sheet.get(relkey),'').lstrip('/')
         if path not in ('worksheets/sheet1.xml','xl/worksheets/sheet1.xml'):
             return {}
-        strings = []
-        if 'xl/sharedStrings.xml' in names:
-            strings = [''.join(entry.itertext()) for entry in ET.fromstring(book.read('xl/sharedStrings.xml'))]
-        cells = {}
-        for cell in ET.fromstring(book.read('xl/worksheets/sheet1.xml')).findall('.//{*}c'):
-            ref = cell.get('r')
-            if not ref or cell.find('{*}f') is not None:
-                continue
-            value = cell.findtext('{*}v', '')
-            if cell.get('t') == 's' and value:
-                value = strings[int(value)]
-            elif cell.get('t') == 'inlineStr':
-                element = cell.find('{*}is')
-                value = ''.join(element.itertext()) if element is not None else ''
-            cells[ref] = value.strip()
+        cells = _first_sheet_cells(book)
         if any(normalized(cells.get(ref,'')) != label for ref,label in FORM_FIELDS.items()):
             return {}
         return cells
@@ -197,3 +206,41 @@ def charter_project_site(subject, documents, cities):
     if len(verified) > 1:
         raise ValueError('Charter project plans disagree on the city. Confirm the correct project limits.')
     return next(iter(verified), '')
+
+
+def greenfield_packet_city(project_id, attachments):
+    """Verify a numbered TWSC packet using the BOM and service-address roster."""
+    files = [(str(a.get('name') or '').strip().upper(), a) for a in attachments
+             if isinstance(a, dict) and not a.get('isInline')]
+    maps = (a for name,a in files if re.fullmatch(re.escape(project_id)+r'[_ -](?:BEFORE|AFTER)[_ -]FIBER(?:[ _-]\d+)?\.PDF', name))
+    if not any(decoded[2].startswith(b'%PDF-') for a in maps if (decoded := graph.attachment_bytes(a))):
+        return ''
+    sheets = []
+    for role in ('BOM', 'HAF'):
+        matches = [a for name,a in files if name == f'{project_id}_{role}_FIBER.XLSX']
+        if len(matches) != 1:
+            return ''
+        decoded = graph.attachment_bytes(matches[0])
+        if not decoded or len(decoded[2]) > 5_000_000:
+            return ''
+        try:
+            with zipfile.ZipFile(io.BytesIO(decoded[2])) as book:
+                sheets.append(_first_sheet_cells(book))
+        except (zipfile.BadZipFile, ET.ParseError, IndexError, TypeError, ValueError, OSError, RuntimeError, NotImplementedError, zlib.error):
+            return ''
+    bom, homes = sheets
+    if bom.get('A1','').upper() != 'POLYGON' or bom.get('B1','').upper() != 'SPECFILE':
+        return ''
+    specfiles = {value.casefold() for ref,value in bom.items()
+                 if ref.startswith('B') and ref != 'B1' and value and ref[1:].isdigit()}
+    if specfiles != {'twsc'}:
+        return ''
+    if homes.get('L1','').upper() != 'CITY NAME' or homes.get('M1','').upper() != 'STATE CODE':
+        return ''
+    sites = {(value.casefold(), homes.get('M'+ref[1:],'').upper())
+             for ref,value in homes.items()
+             if ref.startswith('L') and ref != 'L1' and value and ref[1:].isdigit()}
+    if len(sites) != 1:
+        return ''
+    city, state = sites.pop()
+    return city.title() if state == 'SC' else ''

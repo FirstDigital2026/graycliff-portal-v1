@@ -303,5 +303,152 @@ class IntakePressureTests(unittest.TestCase):
             self.assertEqual(destinations['4'], 'Imported')
 
 
+    def test_greenfield_feed_requires_one_current_directive_and_verified_packet(self):
+        project = '7123240'
+        subject = project+' Oxford Florence, SC Greenfield'
+        directive = 'Right now, all we need to do is lay a temp out to feed 1340 Test Rd.'
+        def attachment(name, data):
+            return {'name':name, '@odata.type':'#microsoft.graph.fileAttachment',
+                    'contentBytes':base64.b64encode(data).decode()}
+
+        def workbook(role, cells):
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, 'w') as book:
+                rows = ''.join(f'<c r="{ref}" t="inlineStr"><is><t>{value}</t></is></c>'
+                               for ref,value in cells.items())
+                book.writestr('xl/worksheets/sheet1.xml', f'<worksheet><sheetData><row>{rows}</row></sheetData></worksheet>')
+            return attachment(f'{project}_{role}_FIBER.xlsx', stream.getvalue())
+
+        maps = attachment(project+'_AFTER_FIBER.pdf', b'%PDF-fixture')
+        bom = workbook('BOM', {'A1':'POLYGON','B1':'SPECFILE','B2':'twsc'})
+        homes = workbook('HAF', {'L1':'CITY NAME','M1':'STATE CODE','L2':'ELGIN','M2':'SC','L3':'Elgin','M3':'SC'})
+        packet = [maps,bom,homes]
+        contacts = [
+            message(subject, 'Thanks.\nFrom: someone\n'+directive),
+            message(subject, '<p>Thanks</p><blockquote>'+directive+'</blockquote>'),
+            message(subject, 'Hold off. '+directive),
+            message(subject, 'Paul said he will lay a temp out to feed 1340 Test Rd.'),
+            message(subject, directive+' Please install a temp for 1390 Alternate St.'),
+            message(subject, directive, 'coordinator@example.net'),
+            dict(message(subject, directive), sender={'emailAddress':{'address':'other@example.net'}}),
+        ]
+        with patch.object(intake.graph, '_candidate_document_texts', return_value=[]), \
+             patch.object(intake, 'thread_match', return_value=None):
+            item = intake.message_item(Mock(), message(subject, directive), packet)
+            self.assertEqual((item['pid'],item['address'],item['city'],item['market'],item['type']),
+                             (project,'1340 Test Rd','Elgin','Columbia','Standard'))
+            for source in contacts:
+                with self.subTest(body=source['body']), self.assertRaisesRegex(ValueError, 'Email format needs review'):
+                    intake.message_item(Mock(), source, packet)
+            for incomplete in (packet[1:], [maps,homes], [maps,bom], packet+[homes],
+                               [maps,bom,workbook('HAF', {'L1':'CITY NAME','M1':'STATE CODE',
+                                                         'L2':'Elgin','M2':'SC','L3':'Florence','M3':'SC'})]):
+                with self.subTest(attachments=len(incomplete)), self.assertRaisesRegex(ValueError, 'Email format needs review'):
+                    intake.message_item(Mock(), message(subject, directive), incomplete)
+        with patch.object(intake.graph, '_candidate_document_texts', return_value=[
+            ('Design Map.pdf','PID: 7123240\nJob address: 1345 Map Dr, Florence SC\nCRQ: 123456789'),
+        ]), patch.object(intake, 'thread_match', return_value=None):
+            item = intake.message_item(Mock(), message(subject, directive), packet)
+            self.assertEqual((item['address'],item['market'],item['crq_id'],item['type']),
+                             ('1345 Map Dr','Florence','CRQ123456789','CRQ'))
+
+    def test_greenfield_reply_rolls_up_to_existing_job_only(self):
+        title = '1340 Test Rd'
+        values = {'Task Name':title,'Portal Project ID':7123240.0,'City':'Elgin'}
+        sheet = {'columns':[{'id':idx,'title':name} for idx,name in enumerate(values,1)],
+                 'rows':[{'id':30,'cells':[{'columnId':idx,'value':value}
+                                          for idx,value in enumerate(values.values(),1)]}]}
+        store = Mock()
+        store.get_sheet.side_effect = lambda sid, **kw: sheet if sid == intake.AREA['Columbia'] else {'rows':[]}
+        subject = 'Re: [EXTERNAL] Re: 7123240 Oxford Elgin, SC Greenfield'
+        item = intake.message_item(store, message(subject, 'When will the temp be laid?', 'office@firstdigitalsc.com'), [])
+        self.assertEqual((item['pid'],item['address'],item['_greenfield_reply_target']),
+                         ('7123240',title,(intake.AREA['Columbia'],30)))
+        for source in (message(subject.replace('7123240','7123241'), 'Any update?'),
+                       message(subject, 'Any update?', 'someone@example.net')):
+            with self.subTest(subject=source['subject']), self.assertRaisesRegex(ValueError, 'Email format needs review'):
+                intake.message_item(store, source, [])
+
+    def test_only_recent_prewrite_failures_are_retried_without_office_intervention(self):
+        from datetime import datetime, timezone
+        moment = datetime(2026, 12, 21, 20, tzinfo=timezone.utc)
+        fields = {'State':'Import failed', 'Detail':'Failed while reading documents. TypeError.',
+                  'Received At':'2026-12-21T19:00:00Z', 'Last Checked':'2026-12-21T19:20:00Z'}
+        self.assertTrue(intake.prewrite_retry_due(fields, moment))
+        for change in ({'Job Key':'columbia:1'}, {'Last Checked':'2026-12-21T19:59:00Z'},
+                       {'Received At':'2026-12-16T19:00:00Z'}, {'Received At':'invalid'},
+                       {'Detail':'Failed while saving job and source files. TypeError.'}):
+            with self.subTest(change=change):
+                self.assertFalse(intake.prewrite_retry_due(fields|change, moment))
+
+    def test_prewrite_source_replays_before_its_replies_and_never_replays_a_partial_save(self):
+        from datetime import datetime, timedelta, timezone
+
+        received = datetime.now(timezone.utc) - timedelta(hours=1)
+        originals = [
+            {'id':mid, 'subject':mid, 'receivedDateTime':(received+timedelta(minutes=idx)).isoformat()}
+            for idx,mid in enumerate(('assignment','reply','new-reply','partial'))
+        ]
+        by_id = {m['id']:m for m in originals}
+        keys = {mid:hashlib.sha256(mid.encode()).hexdigest() for mid in by_id}
+        attempts = []
+        cols = ['Message Key','State','Detail','Received At','Last Checked','Job Key']
+        ledger = {'columns':[{'id':idx,'title':c} for idx,c in enumerate(cols,1)],'rows':[]}
+        for mid,state,reason,job in (
+            ('assignment','Import failed','Failed while reading documents. TypeError.',''),
+            ('reply','Needs review',intake.BODY_DISPATCH_FORMAT_HOLD,''),
+            ('partial','Import failed','Failed while reading documents. TypeError.','columbia:9'),
+        ):
+            fields = (keys[mid],state,reason,by_id[mid]['receivedDateTime'],received.isoformat(),job)
+            ledger['rows'].append({'cells':[{'columnId':idx,'value':v} for idx,v in enumerate(fields,1)]})
+        store = Mock()
+        store.get_sheet.return_value = ledger
+        connection = sqlite3.connect(':memory:')
+        connection.row_factory = sqlite3.Row
+        self.addCleanup(connection.close)
+
+        def save(store, db, token, source, item, attachments, key, stats, recovered):
+            attempts.append((source['id'], recovered))
+            return 'columbia:30'
+
+        def list_held(token, url):
+            return [[{'id':'assignment'},{'id':'partial'}]] if 'Import%20Failed' in url else [[{'id':'reply'}]]
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, RENDER_SERVICE_ID='srv-d9p0jflbedkc73ds5tn0',
+                                           GRAYCLIFF_RECEIPT_RECOVERY=''))
+            for method,opts in {
+                'ledger_id':{'return_value':1}, 'audit':{}, 'seed_imported_threads':{},
+                'message_item':{'return_value':{}}, 'save_intake_delivery':{'side_effect':save},
+                'notify_import_assignment':{'return_value':None},
+            }.items():
+                stack.enter_context(patch.object(intake, method, **opts))
+            for method,opts in {
+                'access_token':{'return_value':'token'}, 'mailbox':{'return_value':'office@example.net'},
+                'ensure_mail_folder':{'side_effect':lambda token,name:name}, 'message_pages':{'side_effect':list_held},
+                'get_message_details':{'side_effect':lambda token,mid:by_id[mid]},
+                'list_recent_messages':{'return_value':[by_id['new-reply']]}, 'list_attachments':{'return_value':[]},
+                'move_message':{},
+            }.items():
+                stack.enter_context(patch.object(intake.graph, method, **opts))
+            stack.enter_context(patch.object(intake.urllib.request, 'urlopen'))
+            stack.enter_context(patch('billing_recaps.sync_sheet'))
+            stack.enter_context(patch('financial_workflow.monitor'))
+            self.assertTrue(intake.run(store, lambda:connection)['ok'])
+        self.assertEqual(attempts, [('assignment',True),('reply',True),('new-reply',False)])
+
+    def test_unconfirmed_graph_attachment_pages_are_retryable_provider_errors(self):
+        for result in ({'value':None}, {'value':[None]}, {'value':[{}]}, {'value':[], '@odata.nextLink':5}):
+            with self.subTest(result=result), patch.object(intake.graph, 'mailbox', return_value='intake@example.net'), \
+                 patch.object(intake.graph, '_request', return_value=result):
+                for inline in (True, False):
+                    with self.assertRaises(intake.graph.GraphImportError):
+                        intake.graph.list_attachments('token','message',inline_content=inline)
+        with patch.object(intake.graph, 'mailbox', return_value='intake@example.net'), \
+             patch.object(intake.graph, '_request', side_effect=[{'value':[{'id':'a'}]}, b'not JSON']):
+            with self.assertRaisesRegex(intake.graph.GraphImportError, 'attachment response'):
+                intake.graph.list_attachments('token','message',inline_content=False)
+
+
 if __name__ == '__main__':
     unittest.main()

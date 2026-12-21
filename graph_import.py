@@ -84,7 +84,7 @@ def _request(
         try:
             with urllib.request.urlopen(req, timeout=90) as response:
                 raw = response.read()
-                content_type = response.headers.get("Content-Type", "")
+                content_type = str(response.headers.get("Content-Type") or "").lower()
                 if "application/json" in content_type and raw:
                     return json.loads(raw.decode("utf-8"))
                 return raw
@@ -187,6 +187,17 @@ def get_message_details(token: str, message_id: str) -> dict[str, Any]:
     return result if isinstance(result, dict) else {}
 
 
+def _attachment_page(result):
+    if not isinstance(result, dict) or not isinstance(result.get('value'), list):
+        raise GraphImportError('Attachment listing was not confirmed.')
+    if any(not isinstance(item, dict) or not item.get('id') for item in result['value']):
+        raise GraphImportError('An attachment listing entry has no confirmed identifier.')
+    continuation = result.get('@odata.nextLink') or ''
+    if not isinstance(continuation, str):
+        raise GraphImportError('Attachment pagination was not confirmed.')
+    return result['value'], continuation
+
+
 def list_attachment_metadata(token: str, message_id: str) -> list[dict[str, Any]]:
     """List names and sizes without downloading inline-photo payloads."""
     user = urllib.parse.quote(mailbox())
@@ -198,10 +209,8 @@ def list_attachment_metadata(token: str, message_id: str) -> list[dict[str, Any]
         if not url.startswith(root+'?'):
             raise GraphImportError('Unexpected attachment metadata pagination URL.')
         result = _request('GET', url, token=token)
-        if not isinstance(result, dict):
-            raise GraphImportError('Attachment metadata listing was not confirmed.')
-        items.extend(result.get('value', []))
-        url = result.get('@odata.nextLink', '')
+        page, url = _attachment_page(result)
+        items.extend(page)
     return items
 
 
@@ -215,7 +224,10 @@ def list_attachments(token: str, message_id: str, *, inline_content: bool = True
             if item.get('isInline') and str(item.get('contentType', '')).lower().startswith('image/'):
                 continue
             aid = urllib.parse.quote(str(item['id']), safe='')
-            items[index] = _request('GET', f'{GRAPH_ROOT}/users/{user}/messages/{mid}/attachments/{aid}', token=token)
+            data = _request('GET', f'{GRAPH_ROOT}/users/{user}/messages/{mid}/attachments/{aid}', token=token)
+            if not isinstance(data, dict) or data.get('id') != item['id']:
+                raise GraphImportError('An attachment response could not be confirmed.')
+            items[index] = data
         return items
     user = urllib.parse.quote(mailbox())
     mid = urllib.parse.quote(message_id, safe="")
@@ -225,10 +237,8 @@ def list_attachments(token: str, message_id: str, *, inline_content: bool = True
         if not url.startswith(GRAPH_ROOT+'/'):
             raise GraphImportError('Unexpected attachment pagination URL.')
         result=_request('GET',url,token=token)
-        if not isinstance(result,dict):
-            raise GraphImportError('Attachment listing was not confirmed.')
-        items.extend(result.get('value',[]))
-        url=result.get('@odata.nextLink','')
+        page, url = _attachment_page(result)
+        items.extend(page)
     return items
 
 

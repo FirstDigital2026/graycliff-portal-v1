@@ -22,6 +22,7 @@ import base64
 import itertools
 import secrets
 import tempfile
+import traceback
 from pathlib import Path, PurePosixPath
 from smartsheet_api import BASE_URL, INTEGRATION_SOURCE
 from pypdf import PdfReader
@@ -611,6 +612,57 @@ def body_dispatch(message):
             'subject':subject, 'body':source, 'incident_id':'', '_body_dispatch':True}
 
 
+GREENFIELD_SUBJECT = re.compile(r'(?P<pid>\d{7,12})[ \t]+[A-Za-z][\w .&\x27-]*?,?[ \t]+SC[ \t]+Greenfield', re.I)
+GREENFIELD_TEMP = re.compile(
+    r'(?:^|[.!?;,]\s+)(?:please\s+|(?:all\s+)?(?:we|you)\s+(?:only\s+)?need\s+to\s+(?:do\s+is\s+)?)?'
+    r'(?:lay|place|install|run)\s+(?:a\s+)?temp(?:orary)?(?:\s+(?:fiber|line|feed|drop|cable))?'
+    r'\s+(?:out\s+)?(?:to\s+feed|to|at|for)\s+(?P<site>'+formats.STREET+r')(?![A-Za-z0-9])',
+    re.I,
+)
+
+
+def greenfield_subject(subject):
+    return GREENFIELD_SUBJECT.fullmatch(re.sub(r'^(?:\[EXTERNAL\]\s*)+', '', subject.strip(), flags=re.I))
+
+
+def greenfield_temporary_assignment(message, attachments, documents, subject, body):
+    """Release just the confirmed temporary feed within a Spectrum design packet."""
+    match = greenfield_subject(subject)
+    if not match:
+        return None
+    sender = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').strip().casefold()
+    delegated = str(((message.get('sender') or {}).get('emailAddress') or {}).get('address') or '').strip().casefold()
+    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', sender) or (delegated and delegated != sender):
+        return None
+    raw = str((message.get('body') or {}).get('content') or '')
+    raw = re.split(r'''(?is)<blockquote\b|<div\b[^>]*\bid=["'](?:divRplyFwdMsg|appendonsend)["']''', raw, maxsplit=1)[0]
+    raw = re.sub(r'</(?:div|li|tr)>', '\n', raw, flags=re.I)
+    direct = re.split(
+        r'(?im)^[ \t]*(?:>|From:|On .+ wrote:|_{5,}|-{5,}|Get Outlook for|Respectfully\b)',
+        graph._plain_text(raw), maxsplit=1,
+    )[0]
+    if BODY_DISPATCH_STOP.search(direct) or re.search(
+            r"\b(?:do not|don['’]t|no need to|if approved|if needed|could we)\b", direct, re.I):
+        return None
+    request = re.sub(r'\s+', ' ', direct)
+    assignments = list(GREENFIELD_TEMP.finditer(request))
+    if len(assignments) != 1 or len({normalized_address(m[0]) for m in re.finditer(formats.STREET, request, re.I)}) != 1:
+        return None
+    address = assignments[0]['site']
+    project_id = match['pid']
+    printed = evidence.printed_identifiers(documents, address, {'pid': project_id}, attachments)
+    packet_city = evidence.greenfield_packet_city(printed.get('pid', project_id), attachments)
+    city = printed.get('city', packet_city)
+    market = formats.EXTRA_CITIES.get(city.casefold()) or graph._market_for(city, '')
+    if not packet_city or not market:
+        return None
+    return {'pid':printed.get('pid', project_id), 'wo':printed.get('wo',''),
+            'address':printed.get('address', address),
+            'city':city, 'market':market, 'ntp_due':'', 'type':'CRQ' if printed.get('crq_id') else 'Standard',
+            'subject':subject, 'body':body, 'crq_id':printed.get('crq_id',''), 'incident_id':'',
+            'printed_identifiers':printed, 'verified_work_package':True}
+
+
 def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
     subject = str(message.get('subject',''))
     body = graph._plain_text((message.get('body') or {}).get('content',''))
@@ -619,6 +671,9 @@ def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
     if not pid:
         pid = re.search(r'^(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)*["\s]*(\d{7,12})n?\s+\d+\s',subject,re.I)
     documents = graph._candidate_document_texts(attachments) if documents is None else documents
+    if not ntp and not pid:
+        if temporary := greenfield_temporary_assignment(message, attachments, documents, subject, body):
+            return temporary
     email_crq = formats.crq_id(subject)
     email_site = re.search(r'\b('+formats.STREET+r')(?![A-Za-z])', subject, re.I)
     printed = evidence.printed_identifiers(documents, email_site[1] if email_site else '', {
@@ -947,6 +1002,7 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True):
     confirmed_scope = spectrum_scope(message, attachments, fillin=fillin or False, documents=documents)
     linked = thread_match(store,message)
     incident_target = None
+    greenfield_target = None
     try:
         item = parse(message, attachments, allow_body_dispatch=allow_body_dispatch, documents=documents)
         if fillin:
@@ -972,6 +1028,20 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True):
             exact = locate(store, {'pid':'', 'wo':'', 'address':'', 'city':'', 'incident_id':incident})
             if exact and exact[3].get('Portal Job Type') == 'Outage':
                 linked = incident_target = exact
+        reply_prefix = re.match(r'^(?:(?:Re):\s*|\[EXTERNAL\]\s*)+', subject.strip(), re.I)
+        reply_project = greenfield_subject(subject.strip()[reply_prefix.end():]) if reply_prefix and re.search(r'\bRe:', reply_prefix[0], re.I) else None
+        if reply_project:
+            if sender.rsplit('@', 1)[-1] not in {'spectrum.com', 'charter.com', 'graycliffent.com', 'firstdigitalsc.com'}:
+                raise
+            exact = locate(store, {'pid':reply_project['pid'], 'wo':'', 'address':'', 'city':''})
+            if exact and linked and (linked[1], linked[2]['id']) != (exact[1], exact[2]['id']):
+                raise ValueError('The greenfield reply names a different job from the linked conversation.')
+            if exact and str(exact[3].get('Portal Project ID','')) == reply_project['pid']:
+                linked = greenfield_target = exact
+            elif linked and retained_printed_identifiers(linked[3], {}).get('pid'):
+                greenfield_target = linked
+            else:
+                raise
         if not linked:
             linked = reviewed_cutover_match(store, message)
         if not linked:
@@ -993,6 +1063,8 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True):
               'incident_id':incident}
         if incident_target:
             item['_incident_reply_target'] = (incident_target[1], incident_target[2]['id'])
+        if greenfield_target:
+            item['_greenfield_reply_target'] = (greenfield_target[1], greenfield_target[2]['id'])
     if linked:
         item.update(retained_printed_identifiers(linked[3], item))
     # Replies may inherit the scope of one exact existing operational job.
@@ -1079,6 +1151,8 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         if item['wo'] and old.get('Portal Work Order') and item['wo']!=str(old['Portal Work Order']) and not may_correct_typed_id(old,item,'wo'):
             raise ValueError('Reply work order differs from this chain’s job. Office review required.')
         found=linked
+    if '_greenfield_reply_target' in item and (not found or (found[1], found[2]['id']) != item['_greenfield_reply_target']):
+        raise ValueError('The job for this greenfield reply changed before saving. Office review required.')
     if '_incident_reply_target' in item and (not found or (found[1], found[2]['id']) != item['_incident_reply_target']):
         raise ValueError('The job for this incident changed before saving. Office review required.')
     if '_review_target' in item:
@@ -1605,6 +1679,18 @@ def save_intake_delivery(store, db, token, message, item, attachments, key, stat
     return save_message(store, token, message, item, attachments, key, stats, db=db)
 
 
+def prewrite_retry_due(fields, checked_at):
+    if (fields.get('State') != 'Import failed' or fields.get('Job Key')
+            or not str(fields.get('Detail') or '').startswith('Failed while reading documents.')):
+        return False
+    try:
+        received = datetime.fromisoformat(str(fields.get('Received At')).replace('Z', '+00:00'))
+        checked = datetime.fromisoformat(str(fields.get('Last Checked')).replace('Z', '+00:00'))
+        return checked_at - timedelta(hours=72) <= received <= checked_at and checked <= checked_at - timedelta(minutes=10)
+    except (ValueError, TypeError):
+        return False
+
+
 def run(store, db):
     # Three historical services use this repository. Only one may consume Inbox.
     if os.getenv('RENDER_SERVICE_ID','') != 'srv-d9p0jflbedkc73ds5tn0':
@@ -1640,25 +1726,32 @@ def run(store, db):
         holds={str(v.get('Message Key')):v for row in ledger.get('rows',[]) if (v:=vals(ledger,row)).get('State')=='Needs review' and str(v.get('Message Key')) not in reconciled and str(v.get('Detail','')).startswith(('Incident email contains multiple possible sites.', 'NTP completion date is missing.', 'Email format needs review: no reliable PID, NTP, CRQ or outage subject.', 'Area or job location is missing.'))}
         scope_recovery_keys = spectrum_scope_recovery_keys(ledger)
         retry_keys = set()
-        if holds or messages:
+        checked_at = datetime.now(timezone.utc)
+        prewrite = {str(v['Message Key']):v for row in ledger.get('rows', []) if (v:=vals(ledger,row)).get('Message Key') not in reconciled and prewrite_retry_due(v, checked_at)}
+        if holds or prewrite or messages:
             with db() as connection:
                 connection.execute('CREATE TABLE IF NOT EXISTS portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
-                claimed = {row[0] for row in connection.execute('SELECT message_key FROM portal_intake_review')} if holds else set()
-        if holds:
-            try:
-                candidates = retry_candidates(token, review, holds, claimed)
-            except Exception:
-                stats['reviewRetryDeferred'] = 1
-                candidates = []
+                claimed = {row[0] for row in connection.execute('SELECT message_key FROM portal_intake_review')} if holds or prewrite else set()
+        if holds or prewrite:
+            candidates = []
+            for folder, eligible, limit in ((review, holds, 20), (failed, prewrite, 4)):
+                if eligible:
+                    try:
+                        candidates.extend(retry_candidates(token, folder, eligible, claimed, limit=limit))
+                    except Exception:
+                        stats['reviewRetryDeferred'] = stats.get('reviewRetryDeferred', 0) + 1
             retry_messages = []
             for held_key, message_id in candidates:
                 try:
                     retry_messages.append(graph.get_message_details(token, message_id))
                 except Exception:
-                    audit(store, sid, held_key)
+                    record_intake_state(store, sid, held_key, stats)
                     continue
                 retry_keys.add(held_key)
+            retry_messages.sort(key=lambda message: str(message.get('receivedDateTime') or ''))
             messages = list(reversed(retry_messages)) + messages
+            if prewrite and all(message.get('receivedDateTime') for message in messages):
+                messages.sort(key=lambda message: message['receivedDateTime'], reverse=True)
         for message in reversed(messages):
             key = hashlib.sha256(str(message.get('internetMessageId') or message['id']).encode()).hexdigest()
             held_attachments = None
@@ -1671,6 +1764,8 @@ def run(store, db):
                     held_attachments = formats.enrich_push_parent(token, message, held_attachments)
                 except Exception:
                     stats['reviewRetryDeferred'] = stats.get('reviewRetryDeferred', 0) + 1
+                    if key in prewrite:
+                        record_intake_state(store, sid, key, stats)
                     continue
             guard = message_guard(key)
             if not guard.acquire(blocking=False):
@@ -1743,7 +1838,8 @@ def run(store, db):
                         stats['recaps']=stats.get('recaps',0)+1
                         continue
                     # New body-only dispatch support must not release historical holds or send late replies.
-                    item = message_item(store, message, attachments, allow_body_dispatch=key not in holds)
+                    phase='recognizing job and area'
+                    item = message_item(store, message, attachments, allow_body_dispatch=key not in holds and key not in prewrite)
                     phase='saving job and source files'
                     # Do not send late acknowledgments for recovered holds.
                     recovered_replay = key in retry_keys or key in scope_recovery_keys
@@ -1785,6 +1881,9 @@ def run(store, db):
                         continue
                     # Do not record provider payloads, credentials or private HTTP data.
                     diagnostic=type(exc).__name__
+                    if phase in {'reading documents', 'recognizing job and area'}:
+                        frame = traceback.extract_tb(exc.__traceback__)[-1]
+                        print(f'Graycliff intake: {phase}: {diagnostic} at {Path(frame.filename).name}:{frame.lineno} ({frame.name})', flush=True)
                     if diagnostic=='SmartsheetError':
                         diagnostic+=': '+str(exc)[:700]
                     fields = {'Received At':message.get('receivedDateTime','')}
