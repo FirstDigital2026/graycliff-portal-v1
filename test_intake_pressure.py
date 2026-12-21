@@ -121,9 +121,11 @@ class IntakePressureTests(unittest.TestCase):
                     intake.message_item(Mock(), source, [])
 
     def test_charter_crq_checks_same_address_and_the_map_prism(self):
-        def workbook(creator='coordinator@charter.com', city='COLUMBIA, SC 29201'):
+        def workbook(creator='coordinator@charter.com', city='COLUMBIA, SC 29201', crq=''):
             cells = {'B3':'Construction SRO Referral &amp; GO 95/128','D5':'Address','E5':'1340 Test Rd',
                      'L5':'City/State/Zip','M5':city,'L6':'PRISM ID#','L10':'Job Type','M10':'Span Replacement'}
+            if crq:
+                cells.update(S10='CRQ #', T10=crq)
             root = '<worksheet><sheetData><row>' + ''.join(
                 f'<c r="{ref}" t="inlineStr"><is><t>{value}</t></is></c>' for ref,value in cells.items()
             ) + '</row></sheetData></worksheet>'
@@ -139,7 +141,8 @@ class IntakePressureTests(unittest.TestCase):
         expected = [('Magellan-1340 Test Rd.pdf','1340 TEST RD\nNODE 1A106 / PRISM 7123240')]
         with patch.object(intake,'thread_match',return_value=None), patch.object(intake,'locate',return_value=None):
             with patch.object(intake.graph,'_candidate_document_texts',return_value=expected):
-                approved = intake.message_item(Mock(), source, [workbook()])
+                approved = intake.message_item(Mock(), source, [workbook(crq='005000123459')])
+                self.assertEqual(approved['crq_id'],'CRQ005000123459')
                 self.assertEqual((approved['market'],approved['city'],approved['type']),('Columbia','Columbia','CRQ'))
                 with self.assertRaisesRegex(ValueError,'scope is not established'):
                     intake.message_item(Mock(), source, [workbook(creator='third-party@example.test')])
@@ -147,12 +150,38 @@ class IntakePressureTests(unittest.TestCase):
                     intake.message_item(Mock(), source, [workbook(),workbook(city='FLORENCE, SC 29501')])
             conflicting = [('Magellan-1340 Test Rd.pdf','1340 TEST RD\nNODE 1A106 / PRISM 7123290')]
             with patch.object(intake.graph,'_candidate_document_texts',return_value=conflicting):
-                with self.assertRaisesRegex(ValueError,'7123240.*7123290'):
-                    intake.message_item(Mock(), source, [workbook()])
+                corrected = intake.message_item(Mock(), source, [workbook()])
+                self.assertEqual(corrected['pid'], '7123290')
+                self.assertFalse(corrected['crq_id'])
+                self.assertEqual(corrected['market'], 'Columbia')
             wrong_street = [('Magellan-1400 Test Rd.pdf','1400 TEST RD\nNODE 1A106 / PRISM 7123240')]
             with patch.object(intake.graph,'_candidate_document_texts',return_value=wrong_street):
                 with self.assertRaisesRegex(ValueError,'scope is not established'):
                     intake.message_item(Mock(), source, [workbook()])
+
+    def test_matching_map_beats_typed_and_paperwork_identifiers(self):
+        source = message('PID 7123240 1340 Test Rd Columbia SC CRQ 005000123456',
+                         'Spectrum. This one will need a CRQ to be scheduled.')
+        plan = ('Magellan-1340 Test Rd.pdf',
+                'SITE ADDRESS: 1340 Test Rd, Columbia SC\nPRISM 7123290\nCRQ 005000123459\n')
+        paperwork = ('CRQ change request.pdf','1340 Test Rd\nCRQ 005000123458')
+        item = intake.parse(source, [], documents=[plan,paperwork])
+        self.assertEqual((item['pid'],item['crq_id'],item['address'],item['city']),
+                         ('7123290','CRQ005000123459','1340 Test Rd','Columbia'))
+        self.assertEqual(item['planned_date'],'')
+        without_map_crq = (plan[0],plan[1].split('CRQ')[0])
+        self.assertEqual(intake.parse(source, [], documents=[without_map_crq,paperwork])['crq_id'],
+                         'CRQ005000123458')
+        with self.assertRaisesRegex(ValueError,'Matching attachments disagree'):
+            intake.parse(source, [], documents=[plan, (plan[0],plan[1].replace('7123290','7123291'))])
+
+    def test_prior_printed_ids_survive_a_typed_follow_up(self):
+        row = {'Task Name':'7123290 · 1340 Test Rd','Portal Printed Identifiers':'{"pid":"7123290","crq_id":"CRQ005000123459"}'}
+        update = intake.retained_printed_identifiers(row, {'address':'1340 Test Rd','pid':'7123240',
+                                                          'crq_id':'CRQ005000123456','planned_date':'2026-12-25'})
+        self.assertEqual((update['pid'],update['crq_id'],update['planned_date']),
+                         ('7123290','CRQ005000123459',''))
+        self.assertFalse(intake.retained_printed_identifiers(row, {'address':'999 Example Rd'}))
 
     def test_pdf_worker_reads_a_real_plan_and_preserves_work_order_layout(self):
         from pypdf import PdfWriter

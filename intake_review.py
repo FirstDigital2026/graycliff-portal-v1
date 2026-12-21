@@ -4,6 +4,7 @@ from datetime import date
 import graph_import as graph
 import operations_intake as intake
 import intake_formats as formats
+import intake_evidence as evidence
 
 PATH = '/api/portal/intake-review'
 STATES = {'Needs review', 'Import failed', 'Received'}
@@ -191,7 +192,20 @@ def _handle(store, db, payload):
         jobkey = recovered
     else:
         item['_review_target'] = expected
-        found = intake.locate(store, item, intake.thread_match(store, message))
+        files, stream = intake.review_attachment_inputs(token, message['id'])
+        printed = evidence.printed_identifiers(graph._candidate_document_texts(files), item.get('address',''), item, files)
+        if printed:
+            item.update(printed, printed_identifiers=printed)
+            if printed.get('city'):
+                city = printed['city']
+                market = formats.EXTRA_CITIES.get(city.casefold()) or graph._market_for(city, '')
+                if not market:
+                    raise ValueError('The printed city is not mapped to a portal area. Check the job routing.')
+                item['market'] = market
+        linked = intake.thread_match(store, message)
+        if linked:
+            item.update(intake.retained_printed_identifiers(linked[3], item))
+        found = intake.locate(store, item, linked)
         if expected:
             if not found or found[0].lower()+':'+str(found[2]['id']) != expected:
                 raise ValueError('The reviewed details do not uniquely match the selected existing job. Check its location, PID and work order.')
@@ -199,7 +213,6 @@ def _handle(store, db, payload):
                 raise ValueError('Historical jobs require office review before changing their source record.')
         elif found:
             raise ValueError('An existing job matches this email. Select that job to link the source instead of creating a duplicate.')
-        files, stream = intake.review_attachment_inputs(token, message['id'])
         with db() as c:
             claim = 'PENDING:'+expected if expected else ''
             c.execute(

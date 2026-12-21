@@ -49,11 +49,10 @@ def _worksheet_fields(raw):
         strings = []
         if 'xl/sharedStrings.xml' in names:
             strings = [''.join(entry.itertext()) for entry in ET.fromstring(book.read('xl/sharedStrings.xml'))]
-        wanted = set(FORM_FIELDS) | {'E5','M5','M6','M10'}
         cells = {}
         for cell in ET.fromstring(book.read('xl/worksheets/sheet1.xml')).findall('.//{*}c'):
             ref = cell.get('r')
-            if ref not in wanted or cell.find('{*}f') is not None:
+            if not ref or cell.find('{*}f') is not None:
                 continue
             value = cell.findtext('{*}v', '')
             if cell.get('t') == 's' and value:
@@ -65,6 +64,87 @@ def _worksheet_fields(raw):
         if any(normalized(cells.get(ref,'')) != label for ref,label in FORM_FIELDS.items()):
             return {}
         return cells
+
+
+def _charter_workbooks(attachments, street):
+    if not street:
+        return
+    for file in attachments:
+        if file.get('isInline') or not str(file.get('name','')).lower().endswith('.xlsx'):
+            continue
+        decoded = graph.attachment_bytes(file)
+        if not decoded or len(decoded[2]) > 10_000_000:
+            continue
+        try:
+            info = _worksheet_fields(decoded[2])
+        except (zipfile.BadZipFile, ET.ParseError, IndexError, TypeError, ValueError, OSError, RuntimeError, NotImplementedError, zlib.error):
+            continue
+        if info.get('M10') and normalized(info.get('E5','')) == normalized(street):
+            yield info
+
+
+def _workbook_crqs(attachments, street):
+    found = set()
+    for info in _charter_workbooks(attachments, street):
+        for ref, label in info.items():
+            if match := PRINT_FIELDS['crq_id'].fullmatch(label):
+                found.add(match[1])
+            elif re.fullmatch(r'CRQ(?: ID| number| no\.?)?[ #:]*', label, re.I):
+                if cell := re.fullmatch(r'([A-Y])(\d+)', ref):
+                    value = info.get(chr(ord(cell[1])+1)+cell[2], '')
+                    if re.fullmatch(r'\d{6,15}', value):
+                        found.add(value)
+    return found
+
+
+PRINT_FIELDS = {
+    'pid': re.compile(r'\b(?:PRISM|PID)(?:[ \t]+ID)?[ \t:#-]*(\d{7,12})\b', re.I),
+    'crq_id': re.compile(r'\bCRQ(?:[ \t]+(?:ID|number|no\.?))?[ \t:#-]*(\d{6,15})\b', re.I),
+    'wo': re.compile(r'\b(?:Work[ \t]+Order|WO)(?:[ \t]+(?:ID|number|no\.?))?[ \t:#-]*(\d{6,12})\b', re.I),
+}
+MAP_FILE = re.compile(r'\b(?:magellan|map|redline|marked|design|print|before fiber|after fiber)\b', re.I)
+CRQ_FILE = re.compile(r'\b(?:CRQ|change request|MOP|maintenance window)\b', re.I)
+MAP_ADDRESS = re.compile(r"(?im)^[ \t]*(?:job|work|service|site|project)[ \t]+address[ \t]*:[ \t]*(\d{1,6}[^\r\n,]{3,90})(?:,[ \t]*([A-Za-z .'-]+?)[ \t,]+(?:SC|NC)\b)?")
+
+
+def printed_identifiers(documents, street, supplied, attachments=()):
+    """Use labeled values from the map for this job, then its CRQ paperwork."""
+    maps = {kind: set() for kind in PRINT_FIELDS}
+    paperwork = set()
+    locations = {}
+    for filename, text in documents:
+        name = re.sub(r'[_-]', ' ', filename)
+        is_map = bool(MAP_FILE.search(name))
+        if not (is_map or CRQ_FILE.search(name)):
+            continue
+        matches = {kind: set(reco.findall(text)) for kind, reco in PRINT_FIELDS.items()}
+        same_street = bool(street and re.search(r'\b'+re.escape(normalized(street))+r'\b', normalized(text)))
+        same_id = any(supplied.get(kind, '').removeprefix('CRQ') in values for kind, values in matches.items())
+        sites = {normalized(m[1]): (m[1].strip(), (m[2] or '').strip().title())
+                 for m in MAP_ADDRESS.finditer(text)}
+        if not same_street and not (is_map and same_id):
+            continue
+        if is_map:
+            for kind, values in matches.items():
+                maps[kind].update(values)
+            locations.update(sites)
+        else:
+            paperwork.update(matches['crq_id'])
+    result = {}
+    for kind, values in maps.items():
+        candidates = values or ((paperwork | _workbook_crqs(attachments, street)) if kind == 'crq_id' else set())
+        if len(candidates) > 1:
+            raise ValueError(f'Matching attachments disagree on {kind}: {", ".join(sorted(candidates))}. Confirm the correct map or CRQ paperwork.')
+        if candidates:
+            result[kind] = ('CRQ' if kind == 'crq_id' else '') + next(iter(candidates))
+    if len(locations) > 1:
+        raise ValueError('Matching maps show different labeled job addresses.')
+    if locations:
+        address, city = next(iter(locations.values()))
+        result['address'] = address
+        if city:
+            result['city'] = city
+    return result
 
 
 def charter_crq_site(attachments, documents, street, pid):
@@ -79,18 +159,7 @@ def charter_crq_site(attachments, documents, street, pid):
         return ''
     cities = set()
     workbook_ids = set()
-    for file in attachments:
-        if file.get('isInline') or not str(file.get('name','')).lower().endswith('.xlsx'):
-            continue
-        decoded = graph.attachment_bytes(file)
-        if not decoded or len(decoded[2]) > 10_000_000:
-            continue
-        try:
-            info = _worksheet_fields(decoded[2])
-        except (zipfile.BadZipFile, ET.ParseError, IndexError, TypeError, ValueError, OSError, RuntimeError, NotImplementedError, zlib.error):
-            continue
-        if not info.get('M10') or normalized(info.get('E5','')) != street_key:
-            continue
+    for info in _charter_workbooks(attachments, street):
         city = re.fullmatch(r"([A-Z][A-Z .'-]{1,34}),[ \t]*(SC|NC)[ \t]+\d{5}(?:-\d{4})?", info.get('M5',''), re.I)
         if not city:
             continue
@@ -99,9 +168,8 @@ def charter_crq_site(attachments, documents, street, pid):
             workbook_ids.add(info['M6'])
     if not cities:
         return ''
-    ids = workbook_ids | {match for _, text in sources for match in PRISM.findall(text)}
-    if ids - {pid}:
-        raise ValueError(f'Email PID {pid} conflicts with work package PRISM {", ".join(sorted(ids - {pid}))}. Confirm the correct PID and marked map.')
+    map_ids = {match for _, text in sources for match in PRISM.findall(text)}
+    ids = map_ids or workbook_ids
     if len(cities) != 1:
         raise ValueError('Charter workbooks disagree on the city for this address. Confirm the correct work location.')
     return next(iter(cities)) if ids == {pid} else ''

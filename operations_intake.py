@@ -618,10 +618,19 @@ def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
     pid = re.search(r'\b(?:PID|PRISM(?:\s+ID)?|PNG|P(?=\s*#))\s*[:#-]?\s*(\d{6,12})(?!\d)', subject,re.I)
     if not pid:
         pid = re.search(r'^(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)*["\s]*(\d{7,12})n?\s+\d+\s',subject,re.I)
+    documents = graph._candidate_document_texts(attachments) if documents is None else documents
+    email_crq = formats.crq_id(subject)
+    email_site = re.search(r'\b('+formats.STREET+r')(?![A-Za-z])', subject, re.I)
+    printed = evidence.printed_identifiers(documents, email_site[1] if email_site else '', {
+        'pid': pid[1] if pid else (ntp.prism if ntp else ''), 'crq_id': email_crq,
+        'wo': ntp.work_order if ntp else '',
+    }, attachments)
     approval = formats.current_crq(message, body)
     category = approval.get('type') or category_for_message(subject, body)
     if category == 'Standard':
         category = current_graycliff_assignment_type(message, subject) or category
+    if category == 'Standard' and printed.get('crq_id'):
+        category = 'CRQ'
     if not pid and category == 'Project':
         pid = re.match(r'^\s*(\d{7,12})\s+\S', subject)
     subject_site = re.search(
@@ -642,14 +651,13 @@ def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
         dispatch = body_dispatch(message)
         if dispatch:
             return dispatch
-    if not ntp and not pid and not crq and not outage and not formats.PUSH.search(subject):
+    if not ntp and not pid and not printed.get('pid') and not crq and not outage and not formats.PUSH.search(subject):
         raise ValueError(BODY_DISPATCH_FORMAT_HOLD)
     parsed = ntp or graph.ParsedNtp('',pid.group(1) if pid else '',subject)
     # A coordinator's signature address is never a job location.
     if ntp:
         parsed.address = ''
         parsed.city = ''
-    documents = graph._candidate_document_texts(attachments) if documents is None else documents
     document_ids={m.group(1) for _,text in documents if re.search(r'Work\s+Order\s*#',text,re.I) and (m:=re.search(r'PRISM\s+ID\s*:\s*(\d+)',text,re.I))}
     if len(document_ids)>1 and not pid:raise ValueError('Multiple NTP jobs are attached. Office review required before importing.')
     parsed = graph.enrich_ntp_from_attachments(parsed,attachments,documents=documents)
@@ -670,10 +678,14 @@ def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
                 candidate=next((v for v in lines[index+1:] if v.strip()),'')[left:right].strip()
                 if re.match(r'^\d+\s+',candidate):
                     parsed.address=candidate
-    if pid and parsed.prism and pid.group(1) != parsed.prism:
+    if not printed.get('pid') and pid and parsed.prism and pid.group(1) != parsed.prism:
         raise ValueError('Subject PID conflicts with the attached NTP. Review the documents.')
-    if not parsed.prism and pid:
+    if printed.get('pid'):
+        parsed.prism = printed['pid']
+    elif not parsed.prism and pid:
         parsed.prism = pid.group(1)
+    if printed.get('wo'):
+        parsed.work_order = printed['wo']
     # Address in the subject is safer than a coordinator's address in a signature.
     ntp_location=bool(parsed.address and parsed.city and parsed.prism and parsed.work_order)
     forwarded_site = forwarded_work_order_site(body, attachments, parsed.work_order) if ntp and not ntp_location else None
@@ -740,6 +752,8 @@ def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
         elif pid and address and normalized_address(address[1]) == normalized_address(parsed.address):
             parsed.city = (matched_document_city(parsed.address, documents, cities)
                            or matching_filename_city(parsed.address, attachments, cities))
+    parsed.address = printed.get('address') or parsed.address
+    parsed.city = printed.get('city') or parsed.city
     parsed.market = graph._market_for(parsed.city,parsed.address)
     if parsed.city.lower() == 'maxton' and (
         (forwarded_site and forwarded_site[1:] == ('Maxton', 'NC'))
@@ -771,22 +785,38 @@ def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
         if confirmed_site and not parsed.address:
             parsed.address = re.sub(r'^\s*'+re.escape(parsed.prism)+r'\s+', '', subject).strip()
     if confirmed_site:
-        if parsed.city and confirmed_site.casefold() != parsed.city.casefold():
-            raise ValueError(f'The email identifies {parsed.city} but the matching work package identifies {confirmed_site}. Confirm the job city.')
-        parsed.city = confirmed_site
-        parsed.market = formats.EXTRA_CITIES.get(confirmed_site.casefold()) or graph._market_for(confirmed_site, '')
+        parsed.city = printed.get('city') or confirmed_site
+        parsed.market = formats.EXTRA_CITIES.get(parsed.city.casefold()) or graph._market_for(parsed.city, '')
+    if email_crq and printed.get('crq_id') and email_crq != printed['crq_id']:
+        appointment = {}
+        approval = {}
     # Do not use dates in a quoted chain as a current NTP deadline.
     return {'pid':parsed.prism,'wo':parsed.work_order,'address':parsed.address,
             'city':parsed.city,'market':parsed.market,'ntp_due':parsed.due_date,
-            'type':category,'verified_work_package':bool(confirmed_site),
+            'type':category,'verified_work_package':bool(confirmed_site),'printed_identifiers':printed,
             'calendar_road_only':bool(calendar_site and not re.match(r'^\d+\s', parsed.address)),
-            'subject':subject,'body':body,'crq_id':formats.crq_id(subject),'incident_id':formats.incident_id(subject),'planned_date':appointment.get('planned_date',''),'work_shift':approval.get('work_shift','')}
+            'subject':subject,'body':body,'crq_id':printed.get('crq_id') or email_crq,'incident_id':formats.incident_id(subject),'planned_date':appointment.get('planned_date',''),'work_shift':approval.get('work_shift','')}
 
 def normalized_address(text):
     text = str(text).lower()
     for long,short in [('road','rd'),('street','st'),('avenue','ave'),('drive','dr'),('court','ct'),('lane','ln'),('highway','hwy')]:
         text = re.sub(r'\b'+long+r'\b',short,text)
     return re.sub(r'[^a-z0-9]','',text)
+
+def may_correct_typed_id(row, item, kind):
+    """A matching map can correct an earlier typed value on its active email chain."""
+    if not (item.get('printed_identifiers') or {}).get(kind):
+        return False
+    if re.search(r'complete|billed|cancel', str(row.get('Status','')), re.I) or row.get('Portal Billing Status') == 'Submitted':
+        return False
+    if kind == 'crq_id' and row.get('Portal Planned Date'):
+        return False
+    stored = retained_printed_identifiers(row, {})
+    if stored.get(kind):
+        return False
+    return any(normalized_address(m.group()) == normalized_address(item.get('address',''))
+               for m in re.finditer(formats.STREET, str(row.get('Task Name') or ''), re.I))
+
 
 def locate(store, item, linked=None):
     found = []
@@ -804,7 +834,9 @@ def locate(store, item, linked=None):
             match_pid = item['pid'] and (str(v.get('Portal Project ID','')) == item['pid'] or re.search(r'(?<!\d)'+re.escape(item['pid'])+r'(?!\d)',title))
             match_wo = item['wo'] and str(v.get('Portal Work Order','')) == item['wo']
             crqid=item.get('crq_id','');match_crq=bool(crqid and crqid in {str(v.get('Portal CRQ ID','')),formats.crq_id(title),formats.crq_id(str(v.get('Notes','')))})
-            if match_crq and item.get('pid') and v.get('Portal Project ID') and item['pid']!=v['Portal Project ID']:raise ValueError('CRQ identifier conflicts with the supplied PID.')
+            same_thread=bool(linked and linked[1]==sid and linked[2]['id']==row['id'])
+            if match_crq and item.get('pid') and v.get('Portal Project ID') and item['pid']!=str(v['Portal Project ID']) and not (same_thread and may_correct_typed_id(v,item,'pid')):
+                raise ValueError('CRQ identifier conflicts with the supplied PID.')
             normalize = lambda text: re.sub(r'[^a-z0-9]','',str(text).lower())
             address = normalized_address(item['address'])
             # Legacy rows often have a CRQ in the title but no PID column.
@@ -819,14 +851,14 @@ def locate(store, item, linked=None):
                 raise ValueError('This street address already exists with a different city. Review before creating a job.')
             match_address = address_exists and city_matches
             existing_crq=str(v.get('Portal CRQ ID') or formats.crq_id(title) or formats.crq_id(str(v.get('Notes',''))))
-            if match_address and crqid and existing_crq and crqid!=existing_crq:raise ValueError('This location already has a different CRQ. Review the maintenance event before linking.')
+            if match_address and crqid and existing_crq and crqid!=existing_crq and not (same_thread and may_correct_typed_id(v,item,'crq_id')):
+                raise ValueError('This location already has a different CRQ. Review the maintenance event before linking.')
             existing_type = str(v.get('Portal Job Type') or ('CRQ' if re.search(r'\bCRQ',title+' '+str(v.get('Notes','')),re.I) else 'Standard'))
-            same_thread=bool(linked and linked[1]==sid and linked[2]['id']==row['id'])
             if not same_thread and match_address and (item.get('type')=='Project')!=(existing_type=='Project') and not match_pid and not match_wo:
                 raise ValueError('A project at this location is separate from an existing non-project job. Office review required.')
             if not same_thread and match_address and item.get('type')=='Outage' and existing_type!='Outage' and not match_pid and not match_wo:
                 raise ValueError('An outage at this address may be a separate event from the existing regular/CRQ job. Office review required before attaching or creating.')
-            if match_address and item['pid'] and v.get('Portal Project ID') and item['pid']!=v['Portal Project ID']:
+            if match_address and item['pid'] and v.get('Portal Project ID') and item['pid']!=str(v['Portal Project ID']) and not (same_thread and may_correct_typed_id(v,item,'pid')):
                 raise ValueError('This address already has a different project ID. Office review required.')
             if match_pid or match_wo or match_address or match_crq or match_incident:
                 found.append((market,sid,row,v))
@@ -961,6 +993,8 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True):
               'incident_id':incident}
         if incident_target:
             item['_incident_reply_target'] = (incident_target[1], incident_target[2]['id'])
+    if linked:
+        item.update(retained_printed_identifiers(linked[3], item))
     # Replies may inherit the scope of one exact existing operational job.
     # New jobs require affirmative Spectrum evidence, not just a PID or city.
     if not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch')) and not linked and not locate(store,item):
@@ -1003,6 +1037,25 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
         state['acknowledgment']=intake_receipt.finish(store,db,token,jobkey,key)
     return jobkey
 
+def retained_printed_identifiers(row, item):
+    try:
+        saved = json.loads(str(row.get('Portal Printed Identifiers') or '{}'))
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    printed = item.get('printed_identifiers') or {}
+    address = normalized_address(item.get('address') or '')
+    if address and not printed and not any(
+            normalized_address(m.group()) == address
+            for m in re.finditer(formats.STREET, str(row.get('Task Name') or ''), re.I)):
+        return {}
+    updates = {kind: saved[kind] for kind in ('pid','wo','crq_id') if saved.get(kind) and not printed.get(kind)}
+    if updates.get('crq_id') and item.get('crq_id') and item['crq_id'] != updates['crq_id']:
+        updates.update(planned_date='', work_shift='')
+    return updates
+
+
 def save_job_row(store, message, item, key, state, db, retry_db=None):
     state.pop("acknowledgment",None)
     linked = thread_match(store,message)
@@ -1021,9 +1074,9 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         old_incident=formats.incident_id(old.get('Portal Incident ID','')) or formats.incident_id(old.get('Task Name','')) or formats.incident_id(str(old.get('Notes','')).split('\n')[0])
         if item.get('incident_id') and old_incident and item['incident_id']!=old_incident:
             raise ValueError('This email chain contains a different incident ticket. Office review required before linking separate outages.')
-        if item['pid'] and old.get('Portal Project ID') and item['pid']!=str(old['Portal Project ID']):
+        if item['pid'] and old.get('Portal Project ID') and item['pid']!=str(old['Portal Project ID']) and not may_correct_typed_id(old,item,'pid'):
             raise ValueError('Reply PID differs from this chain’s job. Office review required.')
-        if item['wo'] and old.get('Portal Work Order') and item['wo']!=str(old['Portal Work Order']):
+        if item['wo'] and old.get('Portal Work Order') and item['wo']!=str(old['Portal Work Order']) and not may_correct_typed_id(old,item,'wo'):
             raise ValueError('Reply work order differs from this chain’s job. Office review required.')
         found=linked
     if '_incident_reply_target' in item and (not found or (found[1], found[2]['id']) != item['_incident_reply_target']):
@@ -1042,7 +1095,8 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             raise ValueError('Incident thread includes a resolution. Review before opening another active outage.')
         sid = AREA[market]
         row,old = None,{}
-    ensure_columns(store,sid,EXTRA)
+    authority = {kind:value for kind,value in (item.get('printed_identifiers') or {}).items() if kind in ('pid','wo','crq_id')}
+    ensure_columns(store,sid,EXTRA+(['Portal Printed Identifiers'] if authority else []))
     if retry_db is not None:
         # Only claim after job, routing, and sheet schema validation. A rejected email can
         # be retried after the parser or supported locations are updated.
@@ -1058,9 +1112,22 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     if jobtype=='Outage' and item.get('incident_id'):
         values['Portal Incident ID']=item['incident_id']
     if item.get('crq_id'):values['Portal CRQ ID']=item['crq_id']
+    if authority:
+        values['Portal Printed Identifiers'] = json.dumps({**retained_printed_identifiers(old,{}), **authority}, sort_keys=True)
+        if row and linked and authority.get('pid') and may_correct_typed_id(old,item,'pid'):
+            title = str(old.get('Task Name') or '')
+            values['Task Name'] = re.sub(r'^\d{7,12}(?=\s*·)', authority['pid'], title, count=1)
+    closed = market=='History' or bool(old and (str(old.get('Portal Billing Status','')) == 'Submitted' or re.search(r'complete|billed',str(old.get('Status','')),re.I)))
+    map_site = (item.get('printed_identifiers') or {}).get('address')
+    if linked and not closed and map_site and (authority.get('pid') == str(old.get('Portal Project ID') or '')
+                               or authority.get('crq_id') == str(old.get('Portal CRQ ID') or '')):
+        if item.get('market') and item['market'] != market:
+            raise ValueError('The map places this linked job on a different area board. Check the routing before updating it.')
+        values['Task Name'] = (item['pid']+' · ' if item['pid'] else '')+map_site
+        if (item.get('printed_identifiers') or {}).get('city'):
+            values['City'] = item['city']
     incoming=message.get('receivedDateTime') or now()
     newer=formats.newer_source(incoming,old.get('Portal Email Updated At'))
-    closed = market=='History' or bool(old and (str(old.get('Portal Billing Status','')) == 'Submitted' or re.search(r'complete|billed',str(old.get('Status','')),re.I)))
     if item['ntp_due'] and not closed and newer:
         values['Portal NTP Due Date'] = item['ntp_due']
         if jobtype in {'Standard','Project'} and not old.get('Portal Email Due Date'):

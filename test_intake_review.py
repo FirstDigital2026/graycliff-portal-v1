@@ -126,7 +126,7 @@ class ReviewTests(unittest.TestCase):
     def test_existing_match_requires_explicit_link(self):
         key='a'*64;store=Mock(); conn=sqlite3.connect(':memory:')
         self.addCleanup(conn.close)
-        with patch.object(review,'records',return_value=(1,[{'Message Key':key,'State':'Needs review'}])),patch.object(review,'find_message',return_value={'subject':'Dispatch'}),patch.object(review.graph,'access_token',return_value='fake',create=True),patch.object(review,'reviewed_item',return_value={'type':'Outage'}),patch.object(review.intake,'thread_match',return_value=None,create=True),patch.object(review.intake,'locate',return_value=('Florence',1,{'id':123},{}),create=True):
+        with patch.object(review,'records',return_value=(1,[{'Message Key':key,'State':'Needs review'}])),patch.object(review,'find_message',return_value={'id':'fixture','subject':'Dispatch'}),patch.object(review.intake,'review_attachment_inputs',return_value=([],False)),patch.object(review.graph,'access_token',return_value='fake',create=True),patch.object(review,'reviewed_item',return_value={'type':'Outage'}),patch.object(review.intake,'thread_match',return_value=None,create=True),patch.object(review.intake,'locate',return_value=('Florence',1,{'id':123},{}),create=True):
             with self.assertRaisesRegex(ValueError,'existing job matches'):
                 review.handle(store,lambda:conn,{'role':'office','actor':'test@example.invalid','messageKey':key,'action':'resolve'})
             store.list_row_attachments.assert_not_called()
