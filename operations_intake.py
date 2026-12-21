@@ -28,6 +28,7 @@ from pypdf import PdfReader
 from datetime import date, datetime, timedelta, timezone
 import graph_import as graph
 import intake_formats as formats
+import intake_evidence as evidence
 import email_deadlines
 
 AREA = {'Florence': 2515846899388292, 'Columbia': 8067039099834244}
@@ -287,14 +288,34 @@ def spectrum_market_fillin(message, attachments, documents):
     return None
 
 
+OTHER_CUSTOMER = re.compile(r'\b(?:Lumos|Kinetic|SEGRA|SEFH\s*\d+|Lewisville)\b', re.I)
+JOINT_UTILITY_LIST = re.compile(
+    r'\bAT&T\s*,\s*(?:(?:Charter|Verizon)\s*(?:,\s*|\band\b\s*)){1,2}Segra\b', re.I
+)
+
+
 def spectrum_scope(message, attachments, fillin=None, documents=None):
     """A Graycliff sender alone does not establish the customer's work scope."""
     subject = str(message.get('subject', ''))
     body = graph._plain_text((message.get('body') or {}).get('content', ''))
     documents = graph._candidate_document_texts(attachments) if documents is None else documents
-    text = subject+'\n'+body+'\n'+'\n'.join(content for _,content in documents)
-    if re.search(r'\b(?:Lumos|Kinetic|SEGRA|SEFH\s*\d+|Lewisville)\b', text, re.I):
-        raise ValueError('Outside or mixed Spectrum scope (Lumos/Kinetic/SEGRA). Office review required; no operational job changed.')
+    current = subject+'\n'+body
+    outside = 'Outside or mixed Spectrum scope (Lumos/Kinetic/SEGRA). Office review required; no operational job changed.'
+    if OTHER_CUSTOMER.search(current):
+        raise ValueError(outside)
+    project = current_graycliff_assignment_type(message, subject) == 'Project'
+    cities = graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | set(formats.EXTRA_CITIES)
+    for document in documents:
+        text = document[1]
+        if not OTHER_CUSTOMER.search(text):
+            continue
+        # A joint utility list in the specifically identified Charter design
+        # describes existing plant. It does not change whose work was issued.
+        if project and evidence.charter_project_site(subject, [document], cities):
+            text = JOINT_UTILITY_LIST.sub('', text)
+        if OTHER_CUSTOMER.search(text):
+            raise ValueError(outside)
+    text = current+'\n'+'\n'.join(content for _, content in documents)
     return (
         bool(re.search(r'\bSpectrum\b|@(?:[a-z0-9.-]+\.)?charter\.com\b', text, re.I))
         or formats.trusted_no_light(message, body)
@@ -305,8 +326,9 @@ def spectrum_scope(message, attachments, fillin=None, documents=None):
 
 def current_graycliff_assignment_type(message, subject):
     """Classify current coordinator instructions, excluding quoted or withdrawn work."""
-    sender = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '')
-    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', sender, re.I):
+    sender = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').strip().casefold()
+    delegated = str(((message.get('sender') or {}).get('emailAddress') or {}).get('address') or '').strip().casefold()
+    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', sender) or (delegated and delegated != sender):
         return ''
     if not re.match(r'^\s*(?:(?:PID|PRISM)\s*[:#-]?\s*)?\d{7,12}\s+\S', subject, re.I):
         return ''
@@ -478,6 +500,27 @@ BODY_DISPATCH_REQUEST = re.compile(
 )
 
 
+NODE_DOWN_SUBJECT = re.compile(r'(?:NODE[ \t:#-]+)?(\d[A-Z]\d{1,3}E)[ \t]+(?:IS[ \t]+)?DOWN', re.I)
+ROUTE_ADDRESS = r'\d{1,6}[ \t]+(?:(?:N|S|E|W)[ \t]+)?(?:US|SC|HWY|HIGHWAY)[ \t]+\d{1,4}[A-Z]?'
+NODE_ADDRESS = re.compile(
+    r'\b(?:close[ \t]+)?address(?:[ \t]+near[ \t]+the[ \t]+mux)?[ \t]*(?:is|:)[ .:\t]*'
+    r'(?P<address>' + ROUTE_ADDRESS + '|' + formats.STREET + r')'
+    r'[ \t]*,[ \t]*(?P<city>[A-Za-z][A-Za-z .\x27-]{0,34}?)[ \t]*,[ \t]*SC'
+    r'(?:[ \t]+\d{5}(?:-\d{4})?)?(?=[ \t.,;?!]|$)', re.I,
+)
+
+
+def node_outage_site(request, node):
+    """Recognize a direct investigation request and its explicitly labeled location."""
+    command = (r'\b(?:send|dispatch|roll)\s+(?:a\s+|the\s+)?(?:fiber\s+)?splicer'
+               r'\s+(?:out\s+)?to\s+[^.?!]{1,160}?\b'+re.escape(node)+r'\s+(?:is\s+)?down\b')
+    if not re.search(command, request, re.I):
+        return None
+    locations = {(normalized_address(m['address']),m['city'].casefold()):
+                 (m['address'],m['city'].title()) for m in NODE_ADDRESS.finditer(request)}
+    return next(iter(locations.values())) if len(locations) == 1 else None
+
+
 def body_dispatch(message):
     """Recognize one explicit current Spectrum terminal-repair handoff.
 
@@ -487,8 +530,9 @@ def body_dispatch(message):
     subject = str(message.get('subject') or '').strip()
     forward = bool(re.match(r'^(?:\[EXTERNAL\]\s*)?(?:FW|FWD):', subject, re.I))
     clean_subject = re.sub(r'^(?:(?:FW|FWD):\s*|\[EXTERNAL\]\s*)+', '', subject, flags=re.I).strip()
-    if not re.fullmatch(r'refer to construction|(?:fiber )?repair request|dispatch request|splicer request',
-                        clean_subject, re.I):
+    node_outage = NODE_DOWN_SUBJECT.fullmatch(clean_subject)
+    if not node_outage and not re.fullmatch(r'refer to construction|(?:fiber )?repair request|dispatch request|splicer request',
+                                            clean_subject, re.I):
         return None
     address_of = lambda field: str(((message.get(field) or {}).get('emailAddress') or {}).get('address') or '').lower().strip()
     origin = address_of('from')
@@ -520,6 +564,11 @@ def body_dispatch(message):
             return None
         if BODY_DISPATCH_STOP.search(header['subject']):
             return None
+        if node_outage:
+            forwarded_subject = re.sub(r'^(?:\[EXTERNAL\]\s*)+', '', header['subject'].strip(), flags=re.I)
+            forwarded_node = NODE_DOWN_SUBJECT.fullmatch(forwarded_subject)
+            if not forwarded_node or forwarded_node[1].upper() != node_outage[1].upper():
+                return None
         request = segments[1][header.end():]
     else:
         if not re.fullmatch(r'[^@\s]+@(?:spectrum|charter)\.com', origin):
@@ -532,23 +581,31 @@ def body_dispatch(message):
     if BODY_DISPATCH_STOP.search(request):
         return None
     normalized_request = re.sub(r'\s+', ' ', request).strip()
-    matches = list(BODY_DISPATCH_REQUEST.finditer(normalized_request))
-    if len(matches) != 1:
-        return None
-    match = matches[0]
-    # Do not take the first site when a second address is stated in the same instruction.
-    if len({normalized_address(m.group()) for m in re.finditer(formats.STREET, normalized_request, re.I)}) != 1:
-        return None
-    address, city = match['address'].strip(), match['city'].strip().title()
+    if node_outage:
+        site = node_outage_site(normalized_request, node_outage[1])
+        if not site:
+            return None
+        address, city = site
+        node = node_outage[1]
+    else:
+        matches = list(BODY_DISPATCH_REQUEST.finditer(normalized_request))
+        if len(matches) != 1:
+            return None
+        match = matches[0]
+        # Do not take the first site when two sites appear in the same instruction.
+        if len({normalized_address(m.group()) for m in re.finditer(formats.STREET, normalized_request, re.I)}) != 1:
+            return None
+        address, city = match['address'].strip(), match['city'].strip().title()
+        node = match['node'] or ''
     market = formats.EXTRA_CITIES.get(city.lower()) or graph._market_for(city, '')
     # Office-confirmed routing for these nodes only; other Bishopville work is not mapped.
-    if not market and city.casefold() == 'bishopville' and (match['node'] or '').upper() in {'2C17E', '2H17E'}:
+    if not market and city.casefold() == 'bishopville' and node.upper() in {'2C17E', '2H17E'}:
         market = 'Florence'
     if not market:
         raise ValueError(f'Body dispatch identified at {address}, {city}, SC, but the portal area is not mapped. Office review required.')
     # A terminal repair is not necessarily an outage. Preserve the normal
     # on-call path only when the current instruction expressly describes one.
-    kind = category_for_subject(normalized_request)
+    kind = 'Outage' if node_outage else category_for_subject(normalized_request)
     return {'pid':'', 'wo':'', 'address':address, 'city':city, 'market':market,
             'ntp_due':'', 'type':'Outage' if kind == 'Outage' else 'Standard',
             'subject':subject, 'body':source, 'incident_id':'', '_body_dispatch':True}
@@ -581,11 +638,11 @@ def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
         category = 'Outage'
     crq = category == 'CRQ'
     outage = category == 'Outage'
+    if allow_body_dispatch and not (ntp or pid or crq or formats.PUSH.search(subject)):
+        dispatch = body_dispatch(message)
+        if dispatch:
+            return dispatch
     if not ntp and not pid and not crq and not outage and not formats.PUSH.search(subject):
-        if allow_body_dispatch:
-            dispatch = body_dispatch(message)
-            if dispatch:
-                return dispatch
         raise ValueError(BODY_DISPATCH_FORMAT_HOLD)
     parsed = ntp or graph.ParsedNtp('',pid.group(1) if pid else '',subject)
     # A coordinator's signature address is never a job location.
@@ -704,10 +761,25 @@ def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
         areas={a.title() for a in re.findall(r'(?<![a-z0-9_.+-])ntp-(columbia|florence)@graycliffent\.com(?![a-z0-9_.-])',routing,re.I)}
         if len(areas)==1:
             parsed.market=areas.pop()
+    confirmed_site = ''
+    assignment_type = current_graycliff_assignment_type(message, subject)
+    if assignment_type == category == 'CRQ':
+        confirmed_site = evidence.charter_crq_site(attachments, documents, parsed.address, parsed.prism)
+    elif assignment_type == category == 'Project' and parsed.prism:
+        cities = graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | set(formats.EXTRA_CITIES)
+        confirmed_site = evidence.charter_project_site(subject, documents, cities)
+        if confirmed_site and not parsed.address:
+            parsed.address = re.sub(r'^\s*'+re.escape(parsed.prism)+r'\s+', '', subject).strip()
+    if confirmed_site:
+        if parsed.city and confirmed_site.casefold() != parsed.city.casefold():
+            raise ValueError(f'The email identifies {parsed.city} but the matching work package identifies {confirmed_site}. Confirm the job city.')
+        parsed.city = confirmed_site
+        parsed.market = formats.EXTRA_CITIES.get(confirmed_site.casefold()) or graph._market_for(confirmed_site, '')
     # Do not use dates in a quoted chain as a current NTP deadline.
     return {'pid':parsed.prism,'wo':parsed.work_order,'address':parsed.address,
             'city':parsed.city,'market':parsed.market,'ntp_due':parsed.due_date,
-            'type':category,'calendar_road_only':bool(calendar_site and not re.match(r'^\d+\s', parsed.address)),
+            'type':category,'verified_work_package':bool(confirmed_site),
+            'calendar_road_only':bool(calendar_site and not re.match(r'^\d+\s', parsed.address)),
             'subject':subject,'body':body,'crq_id':formats.crq_id(subject),'incident_id':formats.incident_id(subject),'planned_date':appointment.get('planned_date',''),'work_shift':approval.get('work_shift','')}
 
 def normalized_address(text):
@@ -891,7 +963,7 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True):
             item['_incident_reply_target'] = (incident_target[1], incident_target[2]['id'])
     # Replies may inherit the scope of one exact existing operational job.
     # New jobs require affirmative Spectrum evidence, not just a PID or city.
-    if not confirmed_scope and not item.get('_body_dispatch') and not linked and not locate(store,item):
+    if not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch')) and not linked and not locate(store,item):
         raise ValueError(SPECTRUM_SCOPE_HOLD)
     item['email_deadline'] = email_deadlines.completion_deadline(message, item['body'])
     return item
@@ -1590,8 +1662,9 @@ def run(store, db):
                         # Commercial sources never become operational job files or
                         # shared intake attachments. Failed/review copies stay put.
                         continue
-                    if not record_intake_state(store,sid,key,stats,Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime',''),'State':'Received','Detail':'Processing email and documents.'}):
-                        continue
+                    if key not in retry_keys:
+                        if not record_intake_state(store,sid,key,stats,Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime',''),'State':'Received','Detail':'Processing email and documents.'}):
+                            continue
                     from billing_recaps import candidate as is_recap, ingest as ingest_recap
                     if is_recap(message,attachments):
                         workflow_record(db,key,'Billing recap','Processing','Comparing billing recap.',message.get('subject',''),message.get('receivedDateTime',''))

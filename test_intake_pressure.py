@@ -1,8 +1,11 @@
 """Regression and load checks for intake classification and interrupted saves."""
+import base64
 import hashlib
+import io
 import os
 import sqlite3
 import unittest
+import zipfile
 from contextlib import ExitStack
 from unittest.mock import Mock, patch
 
@@ -75,6 +78,124 @@ class IntakePressureTests(unittest.TestCase):
         self.assertEqual(review.suggested_review_fields(project, [], 'office'),
                          {'address':'CCR PH 4&5','type':'Project','pid':'7060507'})
         self.assertNotIn('type', review.suggested_review_fields(project, [], 'lead'))
+
+    def test_forwarded_node_down_routes_the_address_near_the_mux(self):
+        subject = 'Fw: [EXTERNAL] 2G13E Down'
+        header = ('From: Technician <tech@spectrum.com>\nSent: Monday\n'
+                  'To: Coordinator <work@graycliffent.com>\nSubject: [EXTERNAL] 2G13E Down\n\n')
+        request = ('Please send a splicer out to start trouble shooting and see if they can find out '
+                   'why 2G13E is down. Close address near the mux is. 5300 S Hwy 41a, Marion, SC 29571\n'
+                   'Mux location follows.\n4000 Alternate Rd, Florence, SC\n')
+        source = message(subject, header+request)
+        item = intake.body_dispatch(source)
+        self.assertEqual((item['address'],item['city'],item['market'],item['type']),
+                         ('5300 S Hwy 41a','Marion','Florence','Outage'))
+        for body in (
+            header.replace('Subject: [EXTERNAL] 2G13E','Subject: [EXTERNAL] 2G15E')+request,
+            header+request+'Address: 935 Test Rd, Florence, SC 29501',
+            header+'Please disregard.\n'+request,
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(intake.body_dispatch(message(subject, body)))
+
+    def test_charter_plan_can_name_joint_utilities_without_changing_work_scope(self):
+        source = message('7060507 CCR PH 4&5', 'Need a strand and case audit for this one.')
+        cover = ('CHARTER COMMUNICATIONS / SPECTRUM\n'
+                 'FERNANDINA RD - I-26 CORRIDOR, COLUMBIA SC\n'
+                 'CCR 4-5 FERNANDINA RD RELOCATION\n'
+                 'U19: AT&T, Charter, Verizon and Segra to retain existing telecom lines.\n'
+                 'Charter to install: joint with\nAT&T, Verizon, Segra.')
+        documents = [('CCR 4-5 design.pdf', cover)]
+        with patch.object(intake.graph,'_candidate_document_texts',return_value=documents), \
+             patch.object(intake,'thread_match',return_value=None):
+            item = intake.message_item(Mock(), source, [])
+            self.assertEqual((item['type'],item['city'],item['market'],item['address']),
+                             ('Project','Columbia','Columbia','CCR PH 4&5'))
+        for candidate in (
+            [('CCR 4-5 design.pdf', cover+'\nCustomer: SEGRA')],
+            [('CCR 8-9 design.pdf', cover.replace('CCR 4-5','CCR 8-9'))],
+            documents+[('Separate customer instructions.pdf', 'Lumos order')],
+        ):
+            with patch.object(intake.graph,'_candidate_document_texts',return_value=candidate):
+                with self.assertRaisesRegex(ValueError,'mixed Spectrum scope'):
+                    intake.message_item(Mock(), source, [])
+
+    def test_charter_crq_checks_same_address_and_the_map_prism(self):
+        def workbook(creator='coordinator@charter.com', city='COLUMBIA, SC 29201'):
+            cells = {'B3':'Construction SRO Referral &amp; GO 95/128','D5':'Address','E5':'1340 Test Rd',
+                     'L5':'City/State/Zip','M5':city,'L6':'PRISM ID#','L10':'Job Type','M10':'Span Replacement'}
+            root = '<worksheet><sheetData><row>' + ''.join(
+                f'<c r="{ref}" t="inlineStr"><is><t>{value}</t></is></c>' for ref,value in cells.items()
+            ) + '</row></sheetData></worksheet>'
+            raw = io.BytesIO()
+            with zipfile.ZipFile(raw,'w') as book:
+                book.writestr('xl/worksheets/sheet1.xml',root)
+                book.writestr('docProps/core.xml',f'<coreProperties><creator>{creator}</creator></coreProperties>')
+                book.writestr('xl/workbook.xml','<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Project Info" r:id="rId1"/></sheets></workbook>')
+                book.writestr('xl/_rels/workbook.xml.rels','<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+            return {'name':'1340 Test Rd.xlsx','@odata.type':'#microsoft.graph.fileAttachment',
+                    'contentBytes':base64.b64encode(raw.getvalue()).decode()}
+        source = message('7123240 1340 Test Rd', 'This one will need a CRQ to be scheduled.')
+        expected = [('Magellan-1340 Test Rd.pdf','1340 TEST RD\nNODE 1A106 / PRISM 7123240')]
+        with patch.object(intake,'thread_match',return_value=None), patch.object(intake,'locate',return_value=None):
+            with patch.object(intake.graph,'_candidate_document_texts',return_value=expected):
+                approved = intake.message_item(Mock(), source, [workbook()])
+                self.assertEqual((approved['market'],approved['city'],approved['type']),('Columbia','Columbia','CRQ'))
+                with self.assertRaisesRegex(ValueError,'scope is not established'):
+                    intake.message_item(Mock(), source, [workbook(creator='third-party@example.test')])
+                with self.assertRaisesRegex(ValueError,'disagree on the city'):
+                    intake.message_item(Mock(), source, [workbook(),workbook(city='FLORENCE, SC 29501')])
+            conflicting = [('Magellan-1340 Test Rd.pdf','1340 TEST RD\nNODE 1A106 / PRISM 7123290')]
+            with patch.object(intake.graph,'_candidate_document_texts',return_value=conflicting):
+                with self.assertRaisesRegex(ValueError,'7123240.*7123290'):
+                    intake.message_item(Mock(), source, [workbook()])
+            wrong_street = [('Magellan-1400 Test Rd.pdf','1400 TEST RD\nNODE 1A106 / PRISM 7123240')]
+            with patch.object(intake.graph,'_candidate_document_texts',return_value=wrong_street):
+                with self.assertRaisesRegex(ValueError,'scope is not established'):
+                    intake.message_item(Mock(), source, [workbook()])
+
+    def test_pdf_worker_reads_a_real_plan_and_preserves_work_order_layout(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        def pdf(lines):
+            writer = PdfWriter()
+            page = writer.add_blank_page(width=600,height=800)
+            font = DictionaryObject({NameObject('/Type'):NameObject('/Font'),
+                                     NameObject('/Subtype'):NameObject('/Type1'),
+                                     NameObject('/BaseFont'):NameObject('/Helvetica')})
+            page[NameObject('/Resources')] = DictionaryObject({
+                NameObject('/Font'):DictionaryObject({NameObject('/F1'):writer._add_object(font)}),
+            })
+            stream = DecodedStreamObject()
+            stream.set_data(('BT /F1 11 Tf 35 740 Td '+r' 0 -16 Td '.join(
+                f'({line}) Tj' for line in lines
+            )+' ET').encode())
+            page[NameObject('/Contents')] = writer._add_object(stream)
+            out = io.BytesIO()
+            writer.write(out)
+            return out.getvalue()
+
+        plan = intake.graph._pdf_text(pdf(['CHARTER COMMUNICATIONS / SPECTRUM','CORRIDOR, COLUMBIA SC']))
+        self.assertIn('CORRIDOR, COLUMBIA SC', plan)
+        order = intake.graph._pdf_text(pdf(['WORK ORDER DETAILS:', 'Job Address        Site Contact Name',
+                                            '1340 Test Rd       Site Contact']))
+        self.assertRegex(order, r'Job Address\s{2,}Site Contact Name')
+        self.assertIn('1340 Test Rd', order)
+
+    def test_slow_map_worker_cannot_stop_the_next_attachment(self):
+        import subprocess
+        def attachment(name):
+            return {'name':name,'@odata.type':'#microsoft.graph.fileAttachment',
+                    'contentBytes':base64.b64encode(b'%PDF-fixture').decode()}
+        finished = subprocess.CompletedProcess([],0,b'Project plan text',b'')
+        paths = [attachment('First plan.pdf'),attachment('Second plan.pdf')]
+        with patch.object(intake.graph.subprocess,'run',side_effect=[
+            subprocess.TimeoutExpired('pdf-reader',12),finished,
+        ]) as worker:
+            self.assertEqual(intake.graph._candidate_document_texts(paths),
+                             [('Second plan.pdf','Project plan text')])
+            self.assertTrue(all(call.kwargs['timeout'] == 12 for call in worker.call_args_list))
 
     def test_batch_continues_and_committed_job_is_not_replayed(self):
         # Hold/no-write, deferred ledger write, partial save, and failed

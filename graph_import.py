@@ -5,16 +5,18 @@ import html
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import io
 import zipfile
+import zlib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
-
-from pypdf import PdfReader
 
 GRAPH_ROOT = "https://graph.microsoft.com/v1.0"
 TOKEN_ROOT = "https://login.microsoftonline.com"
@@ -291,17 +293,28 @@ def _market_for(city: str, address: str) -> str:
 
 
 
-def _pdf_text(data: bytes) -> str:
+def _pdf_text(data: bytes, *, timeout: float = 12) -> str:
     try:
-        reader = PdfReader(io.BytesIO(data))
-        return "\n".join((page.extract_text(extraction_mode='layout') or "") for page in reader.pages)
-    except Exception:
+        # Isolate PDFium from other thread users and bound time spent on
+        # vector-heavy plans before the scanner moves to the next assignment.
+        reader = Path(__file__).with_name('intake_pdf_text.py')
+        result = subprocess.run(
+            [sys.executable, str(reader)], input=data, capture_output=True,
+            timeout=timeout, check=True,
+        )
+        return result.stdout.decode('utf-8')
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return ""
 
 
 def _candidate_document_texts(attachments: list[dict[str, Any]]) -> list[tuple[str, str]]:
     docs: list[tuple[str, str]] = []
+    remaining = 100 * 1024 * 1024
+    deadline = time.monotonic() + 36
     for item in attachments:
+        timeout = min(12, deadline - time.monotonic())
+        if timeout <= 0:
+            break
         if str(item.get('contentType', '')).lower().startswith('image/'):
             continue
         decoded = attachment_bytes(item)
@@ -310,18 +323,28 @@ def _candidate_document_texts(attachments: list[dict[str, Any]]) -> list[tuple[s
         filename, mime_type, data = decoded
         lower = filename.lower()
         if lower.endswith(".pdf") or mime_type == "application/pdf":
-            text = _pdf_text(data)
-            if text:
+            if len(data) > remaining:
+                continue
+            remaining -= len(data)
+            if text := _pdf_text(data, timeout=timeout):
                 docs.append((filename, text))
         elif lower.endswith(".zip") or mime_type in {"application/zip", "application/x-zip-compressed"}:
             try:
                 with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                    for member in archive.namelist():
-                        if member.lower().endswith(".pdf"):
-                            text = _pdf_text(archive.read(member))
-                            if text:
-                                docs.append((member, text))
-            except Exception:
+                    for member in archive.infolist():
+                        timeout = min(12, deadline - time.monotonic())
+                        if timeout <= 0:
+                            break
+                        if member.is_dir() or not member.filename.lower().endswith(".pdf") or member.file_size > remaining:
+                            continue
+                        remaining -= member.file_size
+                        try:
+                            raw = archive.read(member)
+                        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error):
+                            continue
+                        if text := _pdf_text(raw, timeout=timeout):
+                            docs.append((member.filename, text))
+            except (zipfile.BadZipFile, NotImplementedError, OSError, RuntimeError):
                 continue
     return docs
 
