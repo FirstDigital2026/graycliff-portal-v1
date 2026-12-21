@@ -9,6 +9,7 @@ import json
 import os
 import re
 import threading
+from weakref import WeakValueDictionary
 import sqlite3
 import urllib.request
 import urllib.parse
@@ -34,12 +35,41 @@ SEARCH_SHEETS = {**AREA, 'History':3889686678294404}
 LEDGER = 'Graycliff Email Intake'
 GUARD = threading.Lock()
 JOB_WRITE_GUARD = threading.Lock()
-MESSAGE_GUARDS = tuple(threading.Lock() for _ in range(256))
+MESSAGE_GUARDS = WeakValueDictionary()
+MESSAGE_GUARDS_LOCK = threading.Lock()
 
 
 def message_guard(key):
-    # Bound memory while serializing operations on the same source email.
-    return MESSAGE_GUARDS[int(key[:2], 16)]
+    # Callers retain a strong reference while holding or waiting for the lock.
+    with MESSAGE_GUARDS_LOCK:
+        guard = MESSAGE_GUARDS.get(key)
+        if guard is None:
+            guard = MESSAGE_GUARDS[key] = threading.Lock()
+        return guard
+
+
+def matching_filename_city(address, attachments, cities):
+    """Accept one known city adjacent to the same full street address."""
+    city_names = '|'.join(re.escape(city) for city in sorted(cities, key=lambda city: (-len(city), city)))
+    street = re.compile(r'\b(' + formats.STREET + r')\b', re.I)
+    before = re.compile(r'\b(' + city_names + r')[\s,.-]+$', re.I)
+    after = re.compile(r'^[\s,.-]+(' + city_names + r')\b', re.I)
+    expected = normalized_address(address)
+    matched = set()
+    for attachment in attachments:
+        filename = PurePosixPath(str(attachment.get('name') or '').replace('\\', '/'))
+        if filename.suffix.lower() not in {'.pdf', '.zip', '.xlsx', '.xls', '.xlsm', '.docx', '.dwg', '.kmz'}:
+            continue
+        name = filename.stem.replace('_', ' ')
+        for site in street.finditer(name):
+            if normalized_address(site[1]) != expected:
+                continue
+            for city in (before.search(name[:site.start()]), after.match(name[site.end():])):
+                if city:
+                    matched.add(city[1].casefold())
+    return next(iter(matched)).title() if len(matched) == 1 else ''
+
+
 EXTRA = ['Portal Project ID', 'Portal Work Order', 'Portal NTP Due Date',
          'Portal Intake Key', 'Portal Job Type', 'Portal Incident ID',
          'Portal Claimed By', 'Assigned Technician', 'Portal Assigned At',
@@ -594,6 +624,8 @@ def parse(message, attachments, *, allow_body_dispatch=True):
         matches = [c for c in cities if re.search(r'\b'+re.escape(c)+r'\b',location_text,re.I)]
         if matches:
             parsed.city = max(matches,key=len).title()
+        elif pid and address and normalized_address(address[1]) == normalized_address(parsed.address):
+            parsed.city = matching_filename_city(parsed.address, attachments, cities)
     parsed.market = graph._market_for(parsed.city,parsed.address)
     if parsed.city.lower() == 'maxton' and (
         (forwarded_site and forwarded_site[1:] == ('Maxton', 'NC'))
@@ -1415,6 +1447,17 @@ def run(store, db):
             messages = list(reversed(retry_messages)) + messages
         for message in reversed(messages):
             key = hashlib.sha256(str(message.get('internetMessageId') or message['id']).encode()).hexdigest()
+            held_attachments = None
+            if key in retry_keys:
+                # This is read-only and can be slow for large work packages.
+                # Office review can finish while we fetch the source. Recheck the
+                # durable receipt and claim inside the guard before any writes.
+                try:
+                    held_attachments = graph.list_attachments(token, message['id'], inline_content=False)
+                    held_attachments = formats.enrich_push_parent(token, message, held_attachments)
+                except Exception:
+                    stats['reviewRetryDeferred'] = stats.get('reviewRetryDeferred', 0) + 1
+                    continue
             guard = message_guard(key)
             if not guard.acquire(blocking=False):
                 continue
@@ -1441,8 +1484,10 @@ def run(store, db):
                         continue
                     phase='reading documents'
                     # Graph's hasAttachments flag is false for messages containing only inline pictures.
-                    attachments = graph.list_attachments(token,message['id'],inline_content=False)
-                    attachments = formats.enrich_push_parent(token,message,attachments)
+                    attachments = held_attachments
+                    if attachments is None:
+                        attachments = graph.list_attachments(token,message['id'],inline_content=False)
+                        attachments = formats.enrich_push_parent(token,message,attachments)
                     from billing_closeout import candidate as is_issued_bill, ingest as close_issued_bill
                     from financial_workflow import record as workflow_record
                     if is_issued_bill(message,attachments):

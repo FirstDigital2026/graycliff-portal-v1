@@ -8,6 +8,39 @@ class EmptyStore:
     def get_sheet(self,*args,**kwargs):return {'columns':[],'rows':[]}
 
 class IntakeFormatTests(unittest.TestCase):
+    def test_forwarded_pid_uses_city_next_to_matching_attachment_street(self):
+        mail = {
+            'subject': 'FW: [EXTERNAL] 157 Example Industrial Dr - PID 1234567',
+            'body': {'content': 'Graycliff: 900 Office Road, Florence, SC. '
+                                'From: dispatch@spectrum.com\n'
+                                'We need 110 ft of bore to achieve CAC.'},
+        }
+        files = [
+            {'name': 'Dillon SCDOT Permit - 157 Example Industrial Dr.zip'},
+            {'name': '1234567_AFTER_FIBER.pdf'},
+            {'name': '157 Example Industrial Dr Dillon - Fiber verification.xlsx'},
+            {'name': '157 Example Industrial Dr Columbia.png'},
+            {'name': '156 Example Industrial Dr Columbia.pdf'},
+        ]
+        item = intake.message_item(EmptyStore(), mail, files)
+        self.assertEqual((item['address'], item['city'], item['market'], item['pid']),
+                         ('157 Example Industrial Dr', 'Dillon', 'Florence', '1234567'))
+        self.assertEqual(item['ntp_due'], '')
+        files.append({'name': '157 Example Industrial Drive Columbia - permit.pdf'})
+        item = intake.parse(mail, files)
+        self.assertEqual((item['city'], item['market']), ('', ''))
+
+    def test_review_lock_is_shared_only_by_same_full_message_key(self):
+        key = 'ab' + '1' * 62
+        other_key = 'ab' + '2' * 62
+        with intake.message_guard(key):
+            same_message = intake.message_guard(key)
+            self.assertFalse(same_message.acquire(blocking=False))
+            with intake.message_guard(other_key):
+                pass
+        with same_message:
+            pass
+
     def test_johnston_no_light_with_comma_separated_subject(self):
         m={'subject':'Re: [EXTERNAL] Fw: No Light 7A999E 901 Fictional St, Johnston, SC 29832 LHWO 89999999','from':{'emailAddress':{'address':'dispatcher@firstdigitalsc.com'}},'body':{'content':'From: Dispatch <dispatch@graycliffent.com>\nSpectrum requests a splicer ASAP.\n901 Fictional St, Johnston, SC 29832'}}
         with patch.object(graph,'_candidate_document_texts',return_value=[]):result=intake.message_item(EmptyStore(),m,[])
