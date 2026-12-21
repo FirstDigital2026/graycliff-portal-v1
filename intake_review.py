@@ -45,8 +45,9 @@ def reviewed_item(payload, message):
     item = {k:str(payload.get(k,'')).strip() for k in ('address','city','market','type','pid','wo','ntp_due','body')}
     if item['market'] not in intake.AREA or not item['address'] or len(item['address'])>250:
         raise ValueError('Enter a job location and select Florence or Columbia.')
-    if item['type'] not in ('Standard','CRQ','Outage'):
-        raise ValueError('Select Regular, CRQ or Outage. A manager can convert the job to Project afterward.')
+    job_types = ('Standard', 'CRQ', 'Outage', 'Project') if payload.get('role') == 'office' else ('Standard', 'CRQ', 'Outage')
+    if item['type'] not in job_types:
+        raise ValueError('Select a job category available to your account.')
     if not item['body'] or len(item['body'])>3000:
         raise ValueError('Enter reviewed work instructions, up to 3,000 characters.')
     if item['ntp_due']:
