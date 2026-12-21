@@ -41,6 +41,24 @@ def find_message(token, key, include_inbox=False):
         raise ValueError('Outlook returned an incomplete source listing. The email is still held. Refresh the queue and retry.')
     raise ValueError('This email is no longer in the review folders. Refresh the queue before continuing.')
 
+def suggested_review_fields(message, attachments, role):
+    """Prefill evidence found in the source while leaving unknown fields editable."""
+    try:
+        item = intake.parse(message, attachments, allow_body_dispatch=False)
+    except ValueError:
+        return {}
+    suggested = {key: item[key] for key in ('address','city','market','type','pid','wo','ntp_due')
+                 if item.get(key)}
+    if item.get('type') == 'Project':
+        if role != 'office':
+            suggested.pop('type', None)
+        elif not suggested.get('address') and item.get('pid'):
+            title = re.sub(r'^\s*'+re.escape(item['pid'])+r'\s+', '', item['subject']).strip()
+            if title and len(title) <= 250:
+                suggested['address'] = title
+    return suggested
+
+
 def reviewed_item(payload, message):
     item = {k:str(payload.get(k,'')).strip() for k in ('address','city','market','type','pid','wo','ntp_due','body')}
     if item['market'] not in intake.AREA or not item['address'] or len(item['address'])>250:
@@ -134,9 +152,12 @@ def _handle(store, db, payload):
     if payload.get('action') == 'detail':
         # Raw source is office-only; leads receive the subject, reason and operational form.
         result = {'subject':message.get('subject',''),'received':message.get('receivedDateTime',''),'reason':row.get('Detail','')}
+        metadata = []
         if payload['role']=='office':
             result['body'] = graph._plain_text(message.get('body',{}).get('content',''))[:24000]
-            result['files'] = [a.get('name','File') for a in graph.list_attachment_metadata(token,message['id'])]
+            metadata = graph.list_attachment_metadata(token,message['id'])
+            result['files'] = [a.get('name','File') for a in metadata]
+        result['suggested'] = suggested_review_fields(message, metadata, payload['role'])
         return result
     if payload.get('action') != 'resolve':
         raise ValueError('Unknown review action.')

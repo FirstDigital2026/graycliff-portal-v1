@@ -303,6 +303,57 @@ def spectrum_scope(message, attachments, fillin=None, documents=None):
     )
 
 
+def current_graycliff_assignment_type(message, subject):
+    """Classify current coordinator instructions, excluding quoted or withdrawn work."""
+    sender = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '')
+    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', sender, re.I):
+        return ''
+    if not re.match(r'^\s*(?:(?:PID|PRISM)\s*[:#-]?\s*)?\d{7,12}\s+\S', subject, re.I):
+        return ''
+    raw = str((message.get('body') or {}).get('content') or '')
+    raw = re.split(r'''(?is)<blockquote\b|<div\b[^>]*\bid=["'](?:divRplyFwdMsg|appendonsend)["']''', raw, maxsplit=1)[0]
+    direct = re.split(
+        r'(?im)^\s*(?:From:|On .+ wrote:|_{5,}|-{5,}|Get Outlook for|Respectfully\b)',
+        graph._plain_text(raw), maxsplit=1,
+    )[0]
+    if BODY_DISPATCH_STOP.search(direct) or re.search(
+            r"\b(?:no|without)\s+(?:an?\s+)?(?:CRQs?|(?:case|strand)\s+audit)\b"
+            r"|\b(?:do not|don['’]t|no need to)\s+(?:schedule|perform|complete|do)\b",
+            direct, re.I):
+        return ''
+    if re.search(
+            r'\b(?:need(?:s|ed)?|please (?:do|perform|complete))\s+(?:an?\s+|the\s+)?'
+            r'(?:strand\s+(?:and|&)\s+case|strand|case)\s+audit\b', direct, re.I):
+        return 'Project'
+    if re.search(
+            r'\b(?:need(?:s)?\s+(?:an?\s+)?CRQ\s+to\s+be\s+scheduled'
+            r'|(?:need\s+to|please)\s+schedule\s+(?:an?\s+)?CRQs?)\b',
+            direct, re.I):
+        return 'CRQ'
+    return ''
+
+
+def matched_document_city(address, documents, cities):
+    """Use a city only when attached text ties it to the same street address."""
+    if not address:
+        return ''
+    names = '|'.join(re.escape(city) for city in sorted(cities, key=lambda city: (-len(city), city)))
+    street = formats.STREET.replace(r'\s', r'[ \t]')
+    pattern = re.compile(
+        r'\b(' + street + r')[ \t,.]*(?:\r?\n[ \t]*)?(' + names +
+        r')[ \t,]+(?:SC|NC)\b', re.I,
+    )
+    confirmed = {
+        match[2].casefold()
+        for _, content in documents
+        for match in pattern.finditer(content)
+        if normalized_address(match[1]) == normalized_address(address)
+    }
+    if len(confirmed) > 1:
+        raise ValueError('Attachments give different cities for the job location. Office review required.')
+    return next(iter(confirmed), '').title()
+
+
 def category_for_message(subject, body):
     category = category_for_subject(subject)
     if category != 'Standard':
@@ -503,7 +554,7 @@ def body_dispatch(message):
             'subject':subject, 'body':source, 'incident_id':'', '_body_dispatch':True}
 
 
-def parse(message, attachments, *, allow_body_dispatch=True):
+def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
     subject = str(message.get('subject',''))
     body = graph._plain_text((message.get('body') or {}).get('content',''))
     ntp = graph.parse_recognized_ntp(message)
@@ -512,6 +563,10 @@ def parse(message, attachments, *, allow_body_dispatch=True):
         pid = re.search(r'^(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)*["\s]*(\d{7,12})n?\s+\d+\s',subject,re.I)
     approval = formats.current_crq(message, body)
     category = approval.get('type') or category_for_message(subject, body)
+    if category == 'Standard':
+        category = current_graycliff_assignment_type(message, subject) or category
+    if not pid and category == 'Project':
+        pid = re.match(r'^\s*(\d{7,12})\s+\S', subject)
     subject_site = re.search(
         r'\b('+formats.STREET+r'(?:[ \t]+(?:unit|apt|suite)[ \t]+[\w -]{1,20})?)[ \t]*,[ \t]*([A-Za-z][A-Za-z .\x27-]{1,32}?)[ \t]*,?[ \t]+(SC|NC)[ \t]*,?[ \t]+\d{5}\b',
         subject, re.I,
@@ -537,10 +592,11 @@ def parse(message, attachments, *, allow_body_dispatch=True):
     if ntp:
         parsed.address = ''
         parsed.city = ''
-    document_ids={m.group(1) for _,text in graph._candidate_document_texts(attachments) if re.search(r'Work\s+Order\s*#',text,re.I) and (m:=re.search(r'PRISM\s+ID\s*:\s*(\d+)',text,re.I))}
+    documents = graph._candidate_document_texts(attachments) if documents is None else documents
+    document_ids={m.group(1) for _,text in documents if re.search(r'Work\s+Order\s*#',text,re.I) and (m:=re.search(r'PRISM\s+ID\s*:\s*(\d+)',text,re.I))}
     if len(document_ids)>1 and not pid:raise ValueError('Multiple NTP jobs are attached. Office review required before importing.')
-    parsed = graph.enrich_ntp_from_attachments(parsed,attachments)
-    for filename,text in graph._candidate_document_texts(attachments):
+    parsed = graph.enrich_ntp_from_attachments(parsed,attachments,documents=documents)
+    for filename,text in documents:
         document_pid = re.search(r'PRISM\s+ID\s*:\s*(\d+)',text,re.I)
         if not document_pid or (pid and document_pid.group(1)!=pid.group(1)):
             continue
@@ -625,7 +681,8 @@ def parse(message, attachments, *, allow_body_dispatch=True):
         if matches:
             parsed.city = max(matches,key=len).title()
         elif pid and address and normalized_address(address[1]) == normalized_address(parsed.address):
-            parsed.city = matching_filename_city(parsed.address, attachments, cities)
+            parsed.city = (matched_document_city(parsed.address, documents, cities)
+                           or matching_filename_city(parsed.address, attachments, cities))
     parsed.market = graph._market_for(parsed.city,parsed.address)
     if parsed.city.lower() == 'maxton' and (
         (forwarded_site and forwarded_site[1:] == ('Maxton', 'NC'))
@@ -787,7 +844,7 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True):
     linked = thread_match(store,message)
     incident_target = None
     try:
-        item = parse(message, attachments, allow_body_dispatch=allow_body_dispatch)
+        item = parse(message, attachments, allow_body_dispatch=allow_body_dispatch, documents=documents)
         if fillin:
             item.update(fillin)
     except ValueError as exc:
@@ -835,13 +892,15 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True):
     # Replies may inherit the scope of one exact existing operational job.
     # New jobs require affirmative Spectrum evidence, not just a PID or city.
     if not confirmed_scope and not item.get('_body_dispatch') and not linked and not locate(store,item):
-        raise ValueError('Spectrum work scope is not established. Office review required before creating a job.')
+        raise ValueError(SPECTRUM_SCOPE_HOLD)
     item['email_deadline'] = email_deadlines.completion_deadline(message, item['body'])
     return item
 
 def save_message(store, token, message, item, attachments, key, state, db=None, retry_db=None):
     with JOB_WRITE_GUARD:
         market, sid, row, jobtype, closed = save_job_row(store, message, item, key, state, db, retry_db)
+    jobkey = market.lower()+':'+str(row['id'])
+    state['_saved_job_key'] = jobkey
     if '_review_target' in item:
         state['attachment_followup'] = capture_review_files(
             store, token, message, sid, row['id'], attachments, key, stream=item.get('_review_stream', False))
@@ -869,8 +928,8 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
     # and extracted attachments above, with its receipt in the intake ledger.
     if db is not None:
         import intake_receipt
-        state['acknowledgment']=intake_receipt.finish(store,db,token,market.lower()+':'+str(row['id']),key)
-    return market.lower()+':'+str(row['id'])
+        state['acknowledgment']=intake_receipt.finish(store,db,token,jobkey,key)
+    return jobkey
 
 def save_job_row(store, message, item, key, state, db, retry_db=None):
     state.pop("acknowledgment",None)
@@ -911,14 +970,14 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             raise ValueError('Incident thread includes a resolution. Review before opening another active outage.')
         sid = AREA[market]
         row,old = None,{}
+    ensure_columns(store,sid,EXTRA)
     if retry_db is not None:
-        # Only claim after job and routing validation. A rejected email can
+        # Only claim after job, routing, and sheet schema validation. A rejected email can
         # be retried after the parser or supported locations are updated.
         with retry_db() as connection:
             connection.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)', (
                 key, 'Automatic intake reconciliation', datetime.now(timezone.utc).timestamp(), '',
             ))
-    ensure_columns(store,sid,EXTRA)
     values = {'Portal Project ID':item['pid'] or old.get('Portal Project ID',''),
               'Portal Work Order':item['wo'] or old.get('Portal Work Order','')}
     # Existing CRQ classification and scheduled windows always take precedence.
@@ -1380,6 +1439,16 @@ def move_intake_message(token, message_id, destination, stats):
         stats['mailMoveDeferred'] = stats.get('mailMoveDeferred', 0) + 1
 
 
+def record_intake_state(store, sid, key, stats, **fields):
+    """Keep the source in Outlook when its new ledger state cannot be saved."""
+    try:
+        audit(store, sid, key, **fields)
+    except Exception:
+        stats['ledgerWriteDeferred'] = stats.get('ledgerWriteDeferred', 0) + 1
+        return False
+    return True
+
+
 def spectrum_scope_recovery_keys(ledger):
     """Only manual Inbox requeues of this particular old recognition hold qualify."""
     return {
@@ -1414,10 +1483,16 @@ def run(store, db):
         if os.getenv('GRAYCLIFF_RECEIPT_RECOVERY','').strip():
             from intake_receipt import run_configured_recovery
             run_configured_recovery(store,db,token,ledger)
-        for row in ledger.get('rows', []):
-            reconcile_confirmed_import(store, sid, vals(ledger, row))
-        seed_imported_threads(store,token,imported,db)
         stats = {'created':0,'updated':0,'failed':0,'ignored':0,'replies':0}
+        for row in ledger.get('rows', []):
+            try:
+                reconcile_confirmed_import(store, sid, vals(ledger, row))
+            except Exception:
+                stats['receiptCheckDeferred'] = stats.get('receiptCheckDeferred', 0) + 1
+        try:
+            seed_imported_threads(store,token,imported,db)
+        except Exception:
+            stats['threadBackfillDeferred'] = 1
         messages = graph.list_recent_messages(token, top=40, all_pages=True)
         # Retry recognition holds after parser improvements. Never discard the
         # held source, and never replay an uncertain portal save automatically.
@@ -1474,10 +1549,11 @@ def run(store, db):
                     claimed_for_review = connection.execute('SELECT 1 FROM portal_intake_review WHERE message_key=?', (key,)).fetchone()
                 phase='recording receipt'
                 private_commercial=False
+                stats.pop('_saved_job_key', None)
                 try:
                     if prior and prior['state']=='Imported' and retained_import(store,key,prior['job_key']):
-                        audit(store,sid,key,State='Imported',Detail='Existing job and retained original email verified; duplicate review entry reconciled.',**{'Job Key':prior['job_key']})
-                        move_intake_message(token, message['id'], imported, stats)
+                        if record_intake_state(store,sid,key,stats,State='Imported',Detail='Existing job and retained original email verified; duplicate review entry reconciled.',**{'Job Key':prior['job_key']}):
+                            move_intake_message(token, message['id'], imported, stats)
                         continue
                     # An interrupted office save can still be in Inbox if a mailbox move failed.
                     if claimed_for_review:
@@ -1514,7 +1590,8 @@ def run(store, db):
                         # Commercial sources never become operational job files or
                         # shared intake attachments. Failed/review copies stay put.
                         continue
-                    audit(store,sid,key,Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime',''),'State':'Received','Detail':'Processing email and documents.'})
+                    if not record_intake_state(store,sid,key,stats,Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime',''),'State':'Received','Detail':'Processing email and documents.'}):
+                        continue
                     from billing_recaps import candidate as is_recap, ingest as ingest_recap
                     if is_recap(message,attachments):
                         workflow_record(db,key,'Billing recap','Processing','Comparing billing recap.',message.get('subject',''),message.get('receivedDateTime',''))
@@ -1532,25 +1609,34 @@ def run(store, db):
                     recovered_replay = key in retry_keys or key in scope_recovery_keys
                     jobkey = save_intake_delivery(store, db, token, message, item, attachments, key, stats, recovered_replay)
                     phase='confirming import'
-                    phone = None if key in scope_recovery_keys else notify_import_assignment(store,jobkey,key)
-                    detail='Job and original email saved; existing field status preserved.'
-                    if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
-                    if phone:detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
-                    audit(store,sid,key,State='Imported',Detail=detail,**{'Job Key':jobkey})
+                    stats['_saved_job_key'] = jobkey
                     with db() as connection:
                         connection.execute('INSERT OR REPLACE INTO operations_mail VALUES (?,?,?)',(key,jobkey,'Imported'))
                         if recovered_replay:
                             connection.execute('UPDATE portal_intake_review SET job_key=? WHERE message_key=?',(jobkey,key))
-                    move_intake_message(token, message['id'], imported, stats)
+                    detail='Job and original email saved; existing field status preserved.'
+                    if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
+                    if key not in scope_recovery_keys:
+                        try:
+                            phone = notify_import_assignment(store,jobkey,key)
+                            if phone:detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
+                        except Exception:
+                            detail+=' Phone alert could not be confirmed.'
+                    if record_intake_state(store,sid,key,stats,State='Imported',Detail=detail,**{'Job Key':jobkey}):
+                        move_intake_message(token, message['id'], imported, stats)
                 except ValueError as exc:
                     if phase=='reconciling billing recap':workflow_record(db,key,'Billing recap','Needs attention',str(exc)[:350])
                     if private_commercial:
                         workflow_record(db,key,'Financial document','Needs attention','Private document intake needs attention; check retained source and mailbox.',message.get('subject',''),message.get('receivedDateTime',''))
                         stats['failed']+=1
                         continue
-                    audit(store,sid,key,State='Needs review',Detail=str(exc))
-                    move_intake_message(token, message['id'], review, stats)
-                    stats['ignored'] += 1
+                    partial_job = stats.get('_saved_job_key')
+                    fields = {'State':'Import failed' if partial_job else 'Needs review','Detail':str(exc)}
+                    if partial_job:
+                        fields.update({'Job Key':partial_job, 'Detail':f'Failed while {phase}. {exc}'})
+                    if record_intake_state(store,sid,key,stats,**fields):
+                        move_intake_message(token, message['id'], failed if partial_job else review, stats)
+                    stats['failed' if partial_job else 'ignored'] += 1
                 except Exception as exc:
                     if phase=='reconciling billing recap':workflow_record(db,key,'Billing recap','Needs attention','Recap comparison did not finish. Check its retained intake receipt.')
                     if private_commercial:
@@ -1561,10 +1647,15 @@ def run(store, db):
                     diagnostic=type(exc).__name__
                     if diagnostic=='SmartsheetError':
                         diagnostic+=': '+str(exc)[:700]
-                    audit(store,sid,key,Subject=message.get('subject',''),State='Import failed',Detail=f'Failed while {phase}. {diagnostic}. Check any partially saved job before retrying.',**{'Received At':message.get('receivedDateTime','')})
-                    move_intake_message(token, message['id'], failed, stats)
+                    fields = {'Received At':message.get('receivedDateTime','')}
+                    partial_job = stats.get('_saved_job_key')
+                    if partial_job:
+                        fields['Job Key'] = partial_job
+                    if record_intake_state(store,sid,key,stats,Subject=message.get('subject',''),State='Import failed',Detail=f'Failed while {phase}. {diagnostic}. Check any partially saved job before retrying.',**fields):
+                        move_intake_message(token, message['id'], failed, stats)
                     stats['failed'] += 1
             finally:
+                stats.pop('_saved_job_key', None)
                 guard.release()
         # Refresh comparisons after new sends, even on an otherwise empty inbox.
         from billing_recaps import sync_sheet as sync_recap_sheet

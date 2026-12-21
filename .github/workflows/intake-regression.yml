@@ -16,7 +16,7 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Verify intake and interrupted review recovery
         run: |
-          python -m unittest -v test_body_dispatch
+          python -m unittest -v test_body_dispatch test_intake_pressure test_intake_reconciliation test_intake_review
           python - <<'PY'
           import sqlite3
           from unittest.mock import Mock, patch

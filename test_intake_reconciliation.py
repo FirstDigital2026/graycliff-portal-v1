@@ -137,7 +137,7 @@ class ReconciliationTests(unittest.TestCase):
             for name,value in [('ledger_id',1),('seed_imported_threads',None),('notify_import_assignment',None),('retained_import',True),('message_item',{}),('audit',None)]:
                 stack.enter_context(patch.object(intake,name,return_value=value))
             save=stack.enter_context(patch.object(intake,'save_message',return_value='history:99'))
-            for name,value in [('access_token','fake'),('ensure_mail_folder','fictional-folder'),('list_recent_messages',[]),('list_folder_messages',[message]),('get_message_details',message),('list_attachments',[]),('move_message',None)]:
+            for name,value in [('access_token','fake'),('ensure_mail_folder','fictional-folder'),('list_recent_messages',[]),('message_pages',[[message]]),('get_message_details',message),('list_attachments',[]),('move_message',None)]:
                 stack.enter_context(patch.object(intake.graph,name,return_value=value))
             stack.enter_context(patch.object(intake.formats,'enrich_push_parent',side_effect=lambda t,m,a:a))
             stack.enter_context(patch.object(intake.urllib.request,'urlopen',return_value=Mock()))
@@ -146,7 +146,7 @@ class ReconciliationTests(unittest.TestCase):
             if claimed:save.assert_not_called()
             else:
                 save.assert_called_once()
-                self.assertIsNone(save.call_args.kwargs['db'])
+                self.assertEqual(save.call_args.kwargs, {'retry_db':db})
                 self.assertEqual(connection.execute('SELECT job_key,state FROM operations_mail').fetchone()[:],('history:99','Imported'))
         connection.close()
 

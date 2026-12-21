@@ -1,31 +1,35 @@
-import hashlib, hmac, importlib.util, json, sqlite3, sys, tempfile, time, types, unittest, threading
-from pathlib import Path
+import hashlib, hmac, sqlite3, time, unittest
 from unittest.mock import Mock, patch
 from contextlib import contextmanager, ExitStack
 
-with patch.dict(sys.modules, {'graph_import':types.ModuleType('graph_import'),'operations_intake':types.ModuleType('operations_intake')}):
-    spec=importlib.util.spec_from_file_location('isolated_intake_review',Path(__file__).with_name('intake_review.py'))
-    review=importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(review)
-    review.intake.GUARD=threading.Lock()
+import intake_review as review
+
 
 class ReviewTests(unittest.TestCase):
-    def test_mutating_review_waits_for_intake_and_releases_guard(self):
+    def test_mutating_review_locks_only_its_source_and_releases_guard(self):
+        key = 'a'*64
+        guard = review.intake.message_guard(key)
         with patch.object(review,'_handle') as action:
             def during_save(*args):
-                self.assertFalse(review.intake.GUARD.acquire(blocking=False))
+                self.assertTrue(guard.locked())
+                other = review.intake.message_guard('b'*64)
+                self.assertTrue(other.acquire(blocking=False))
+                other.release()
                 raise ValueError('fictional interrupted save')
             action.side_effect=during_save
             with self.assertRaisesRegex(ValueError,'interrupted save'):
-                review.handle(Mock(),Mock(),{'action':'dismiss'})
-        self.assertTrue(review.intake.GUARD.acquire(blocking=False))
-        review.intake.GUARD.release()
+                review.handle(Mock(),Mock(),{'action':'dismiss','messageKey':key})
+        self.assertFalse(guard.locked())
 
-    def test_busy_intake_never_starts_review_mutation(self):
-        with patch.object(review.intake,'GUARD',Mock()) as guard,patch.object(review,'_handle') as action:
+    def test_busy_source_never_starts_review_mutation(self):
+        key = 'a'*64
+        with patch.object(review.intake,'message_guard',return_value=Mock()) as guard_factory, \
+             patch.object(review,'_handle') as action:
+            guard = guard_factory.return_value
             guard.acquire.return_value=False
-            with self.assertRaisesRegex(ValueError,'automatic check'):
-                review.handle(Mock(),Mock(),{'action':'dismiss'})
+            with self.assertRaisesRegex(ValueError,'currently being saved'):
+                review.handle(Mock(),Mock(),{'action':'dismiss','messageKey':key})
+            guard_factory.assert_called_once_with(key)
             action.assert_not_called()
             guard.release.assert_not_called()
 
@@ -120,10 +124,11 @@ class ReviewTests(unittest.TestCase):
             self.assertNotIn('body',result);self.assertNotIn('files',result)
 
     def test_existing_match_requires_explicit_link(self):
-        key='a'*64;store=Mock()
+        key='a'*64;store=Mock(); conn=sqlite3.connect(':memory:')
+        self.addCleanup(conn.close)
         with patch.object(review,'records',return_value=(1,[{'Message Key':key,'State':'Needs review'}])),patch.object(review,'find_message',return_value={'subject':'Dispatch'}),patch.object(review.graph,'access_token',return_value='fake',create=True),patch.object(review,'reviewed_item',return_value={'type':'Outage'}),patch.object(review.intake,'thread_match',return_value=None,create=True),patch.object(review.intake,'locate',return_value=('Florence',1,{'id':123},{}),create=True):
             with self.assertRaisesRegex(ValueError,'existing job matches'):
-                review.handle(store,Mock(),{'role':'office','actor':'test@example.invalid','messageKey':key,'action':'resolve'})
+                review.handle(store,lambda:conn,{'role':'office','actor':'test@example.invalid','messageKey':key,'action':'resolve'})
             store.list_row_attachments.assert_not_called()
 
     def test_save_retains_source_before_ledger_and_folder_move(self):
@@ -138,7 +143,7 @@ class ReviewTests(unittest.TestCase):
         @contextmanager
         def db():
             with conn:yield conn
-        store=Mock();store.list_row_attachments.return_value=[{'name':'Original-source.eml'},{'name':'site-photo.jpg'}]
+        store=Mock();store.list_row_attachments.return_value=[{'name':'Email-'+key[:20]+'.eml'},{'name':'site-photo.jpg'}]
         def save(*args, **kwargs):
             events.append('save_with_files')
             self.assertEqual(args[4],[{'name':'site-photo.jpg'}])
@@ -151,11 +156,15 @@ class ReviewTests(unittest.TestCase):
             for obj,name,val in [(review.graph,'access_token',lambda:'fake'),(review.intake,'thread_match',lambda *a:None),(review.intake,'locate',lambda *a:None),(review.graph,'list_attachments',lambda *a,**kw:[{'name':'site-photo.jpg'}]),(review.intake,'save_message',save),(review.intake,'audit',lambda *a,**kw:events.append('ledger')),(review.graph,'ensure_mail_folder',lambda *a:'Imported'),(review.graph,'move_message',lambda *a:events.append('move'))]:
                 stack.enter_context(patch.object(obj,name,val,create=True))
             stack.enter_context(patch.object(review.intake,'AREA',{'Florence':1},create=True))
+            stack.enter_context(patch.object(review.intake,'review_attachment_inputs',return_value=([{'name':'site-photo.jpg'}],False)))
             payload={'role':'office','actor':'test@example.invalid','messageKey':key,'action':'resolve'}
             if uncertain:
                 with self.assertRaises(RuntimeError):review.handle(store,db,payload)
-                with self.assertRaisesRegex(ValueError,'already recorded'):review.handle(store,db,payload)
-                self.assertEqual(events,['save_with_files'])
+                with patch.object(review,'saved_review_job',return_value='florence:123'), \
+                     patch.object(review.intake,'capture_review_files',return_value='') as retain:
+                    self.assertEqual(review.handle(store,db,payload)['jobKey'],'florence:123')
+                    retain.assert_called_once()
+                self.assertEqual(events,['save_with_files','ledger','move'])
             else:
                 result=review.handle(store,db,payload)
                 self.assertEqual(result['jobKey'],'florence:123')

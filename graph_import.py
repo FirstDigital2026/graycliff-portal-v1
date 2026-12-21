@@ -400,11 +400,11 @@ def _extract_work_order_document(
 
 
 def enrich_ntp_from_attachments(
-    parsed: ParsedNtp, attachments: list[dict[str, Any]]
+    parsed: ParsedNtp, attachments: list[dict[str, Any]], *, documents=None
 ) -> ParsedNtp:
-    details = _extract_work_order_document(
-        _candidate_document_texts(attachments), parsed.work_order
-    )
+    if documents is None:
+        documents = _candidate_document_texts(attachments)
+    details = _extract_work_order_document(documents, parsed.work_order)
     if not details:
         return parsed
     parsed.prism = details.get("prism") or parsed.prism
