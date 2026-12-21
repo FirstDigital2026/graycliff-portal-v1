@@ -212,6 +212,20 @@ class IntakePressureTests(unittest.TestCase):
         self.assertRegex(order, r'Job Address\s{2,}Site Contact Name')
         self.assertIn('1340 Test Rd', order)
 
+    def test_portal_startup_preserves_the_timed_intake_pdf_reader(self):
+        import field_documents
+
+        original = intake.graph._pdf_text
+        with patch.object(intake.graph, '_pdf_text', wraps=original) as reader:
+            field_documents.install(Mock(import_name='isolated_intake_test'), Mock())
+            self.assertIs(intake.graph._pdf_text, reader)
+            self.assertEqual(intake.graph._candidate_document_texts([{
+                'name':'plan.pdf', '@odata.type':'#microsoft.graph.fileAttachment',
+                'contentBytes':base64.b64encode(b'%PDF-invalid-fixture').decode(),
+            }]), [])
+            reader.assert_called_once()
+            self.assertGreater(reader.call_args.kwargs['timeout'], 0)
+
     def test_slow_map_worker_cannot_stop_the_next_attachment(self):
         import subprocess
         def attachment(name):

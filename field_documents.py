@@ -307,9 +307,6 @@ def backfill(store,limit=1):
     return done
 
 def install(app,store):
-    # Legacy email intake uses the same PDF reader. Keep it outside the web
-    # process and under the same limits, including before field-file extraction.
-    graph._pdf_text=pdf_text
     module=sys.modules.get(app.import_name)
     scheduler=getattr(module,'scheduler',None)
     if scheduler:
