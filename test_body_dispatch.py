@@ -173,5 +173,26 @@ class MorningLightDispatchTests(unittest.TestCase):
                              morning_light_retry_detail=hold['Detail'])
 
 
+
+    def test_explicitly_linked_morning_hold_retains_source_on_standard_job(self):
+        import hashlib
+        original = self.oliver_forward()
+        original['internetMessageId'] = '<example@graycliffent.com>'
+        key = hashlib.sha256(original['internetMessageId'].encode()).hexdigest()
+        old = {'Task Name':'53 Sample Rd · 2B04E','City':'Hamer','Portal Job Type':'Standard',
+               'Portal Intake Key':key, 'Portal Planned Date':'2026-12-23','Status':'Not Started'}
+        def exercise(record):
+            with patch.object(intake, 'thread_match', return_value=('Florence',intake.AREA['Florence'],{'id':42},record)), \
+                    patch.object(intake, 'spectrum_scope', return_value=True), \
+                    patch.object(intake, 'parse', side_effect=ValueError(intake.LIGHT_RESOLUTION_HOLD)):
+                return intake.message_item(Mock(),original,[],allow_body_dispatch=False,
+                                           morning_light_retry_detail=intake.LIGHT_RESOLUTION_HOLD)
+        result = exercise(old)
+        self.assertEqual((result['market'], result['address'], result['type']),
+                         ('Florence','53 Sample Rd · 2B04E','Standard'))
+        for changed in ({'Portal Intake Key':'b'*64}, {'Status':'Complete'}, {'Portal Planned Date':''}, {'Portal Job Type':'Outage'}):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError,'includes a resolution'):
+                exercise(dict(old,**changed))
+
 if __name__ == '__main__':
     unittest.main()
