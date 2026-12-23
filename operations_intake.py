@@ -22,6 +22,8 @@ import base64
 import itertools
 import secrets
 import tempfile
+import subprocess
+import sys
 import traceback
 from pathlib import Path, PurePosixPath
 from smartsheet_api import BASE_URL, INTEGRATION_SOURCE
@@ -638,6 +640,108 @@ LIGHT_STATUS = re.compile(r'\b(?:no|low)[ /-]+light\b', re.I)
 LIGHT_RESOLUTION_HOLD = 'Incident thread includes a resolution. Review before opening another active outage.'
 
 
+
+PORT_SITE = re.compile(
+    r'(?im)^[ \t]*(?:Address[ \t:#-]+)?(?P<address>\d{1,6}[ \t]+[A-Za-z0-9 .\x27-]+?'
+    r'[ \t]+(?:RD|ROAD|ST|STREET|AVE|AVENUE|DR|DRIVE|CT|COURT|LN|LANE|HWY|HIGHWAY|BLVD|BOULEVARD|CIR|CIRCLE|WAY|PKWY|PARKWAY|LP|LOOP))'
+    r'[ \t]*,[ \t]*(?P<city>[A-Za-z .\x27-]{2,35}?)[ \t]*,[ \t]*SC[ \t]+(?P<zip>\d{5})[ \t]*$', re.I)
+PORT_NODE = re.compile(r'(?im)^[ \t]*Node[ \t:#-]+(\d[A-Z]\d{1,3}E)[ \t]*$')
+PORT_NUMBER = re.compile(r'(?im)^[ \t]*Port[ \t:#-]+([1-9]\d?)[ \t]*$')
+PORT_HANDOFF = re.compile(
+    r"(?im)^[ \t]*(?:[A-Za-z]{2,25},[ \t]*)?please[ \t]+(?:send|dispatch|roll)[ \t]+"
+    r"(?:a|the)[ \t]+splicer(?:[ \t]+over)?[ \t]+to[ \t]+(?:replace|repair|fix)[ \t]+"
+    r"(?:the[ \t]+)?port[ \t]+(?:on|in)[ \t]+(?:the[ \t]+)?(?:OTE|MST|fiber terminal)"
+    r"[ \t]+at[ \t]+this[ \t]+location[.!]?[ \t]*$")
+
+def port_site_identity(match):
+    street = re.sub(r'\bloop\b', 'lp', match['address'], flags=re.I)
+    return normalized_address(street), match['city'].strip().casefold(), match['zip']
+
+def forwarded_port_dispatch(message, attachments, documents):
+    """Recognize a generic Job forward only with the current repair, mapped site and node."""
+    subject = str(message.get('subject') or '').strip()
+    if not re.match(r'^(?:FW|FWD):', subject, re.I) or LIGHT_FORWARD_PREFIX.sub('', subject).casefold() != 'job':
+        return None
+    origin = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').strip().casefold()
+    sender = str(((message.get('sender') or {}).get('emailAddress') or {}).get('address') or '').strip().casefold()
+    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', origin) or (sender and sender != origin):
+        return None
+    raw = str((message.get('body') or {}).get('content') or '')
+    if len(raw) > 200_000:
+        return None
+    if str((message.get('body') or {}).get('contentType') or '').lower() == 'html':
+        raw = graph._plain_text(re.sub(r'</(?:div|li|tr)>|<(?:hr|blockquote)\b[^>]*>', '\n', raw, flags=re.I))
+    source = raw.replace('\r\n', '\n').replace('\r','\n').replace('\xa0',' ').replace('**','')
+    headers = list(LIGHT_FORWARD_HEADER.finditer(source))
+    if not headers or BODY_DISPATCH_STOP.search(source[:headers[0].start()]):
+        return None
+    if not re.search(r'\b[A-Z0-9._%+-]+@(?:spectrum|charter)\.com\b', headers[0][1], re.I):
+        return None
+    end = headers[1].start() if len(headers)>1 else len(source)
+    block = source[headers[0].end():end]
+    title = LIGHT_FORWARD_SUBJECT_LINE.search(block)
+    recipient = re.search(r'(?im)^[ \t]*To:[ \t]*(.*?)(?=^[ \t]*(?:Cc|Subject):)', block, re.S|re.M)
+    if (not title or LIGHT_FORWARD_PREFIX.sub('', title[1].strip()).casefold() != 'job'
+            or not recipient or not re.search(r'(?i)(?<![a-z0-9._%+-])'+re.escape(origin)+r'\b', recipient[1])):
+        return None
+    body = block[title.end():]
+    request = re.split(r'(?im)^[ \t]*(?:thank[ \t]+you|thanks|regards)[.!,:]?[ \t]*$', body, maxsplit=1)[0]
+    if BODY_DISPATCH_STOP.search(body) or not PORT_HANDOFF.search(request):
+        return None
+    sites = list(PORT_SITE.finditer(request))
+    nodes = {m[1].upper() for m in PORT_NODE.finditer(request)}
+    ports = {m[1] for m in PORT_NUMBER.finditer(request)}
+    if (len(sites) != 1 or len(nodes) != 1 or len(ports) != 1
+            or not re.search(r'\b(?:broken|damaged|failed)\s+(?:MST|OTE|fiber terminal)\s+port\b',request,re.I)):
+        return None
+    site=sites[0]; node=next(iter(nodes)); identity=port_site_identity(site)
+    # A matching old address cannot establish a new dispatch. A related
+    # cancellation or completed/restored incident is reviewed rather than reopened.
+    for i,h in enumerate(headers[1:],1):
+        older=source[h.end():headers[i+1].start() if i+1<len(headers) else len(source)]
+        if any(port_site_identity(m)==identity for m in PORT_SITE.finditer(older)) and (BODY_DISPATCH_STOP.search(older) or formats.resolved_incident(older)):
+            raise ValueError(LIGHT_RESOLUTION_HOLD)
+    # Require a real technical map with the exact node and an explicit address
+    # label. FreeText annotations are extracted in the existing bounded PDF process.
+    maps = {name for name,text in documents if name.lower().endswith('.pdf')
+            and re.search(r'\b'+re.escape(node)+r'_(?:SE|A)(?:_|\b)',text,re.I)}
+    if not maps or len(maps)>3:
+        return None
+    map_sites=set()
+    selected={}
+    for attachment in attachments:
+        if attachment.get('isInline') or attachment.get('name') not in maps:
+            continue
+        decoded=graph.attachment_bytes(attachment)
+        if not decoded or len(decoded[2])>8*1024*1024:
+            continue
+        try:
+            result=subprocess.run([sys.executable,str(Path(__file__).with_name('intake_pdf_text.py')),'--map-site-labels'],
+                                  input=decoded[2],capture_output=True,timeout=8,check=True)
+            labels=result.stdout.decode('utf-8')
+        except (OSError,subprocess.SubprocessError,UnicodeError):
+            continue
+        # Only paired site/node labels, not unstructured annotations.
+        for label in labels.split('\n\n'):
+            matches=list(PORT_SITE.finditer(label))
+            labels_nodes={m[1].upper() for m in PORT_NODE.finditer(label)}
+            if len(matches)==1 and len(labels_nodes)==1:
+                m=matches[0]; pair=(port_site_identity(m),next(iter(labels_nodes)))
+                map_sites.add(pair);selected[pair]=(m['address'].strip(),m['city'].strip().title())
+    if map_sites != {(identity,node)}:
+        return None
+    address,city=selected[(identity,node)]
+    market=formats.EXTRA_CITIES.get(city.casefold()) or graph._market_for(city,'')
+    if not market:
+        return None
+    kind=category_for_subject(request)
+    if kind=='CRQ':
+        return None
+    return {'pid':'','wo':'','address':address,'city':city,'market':market,
+            'ntp_due':'','type':kind,
+            'subject':subject,'body':source,'incident_id':'','_body_dispatch':True,
+            '_incident_check_body':request, '_port_dispatch':True}
+
 def light_forward_subject(subject):
     clean = LIGHT_FORWARD_PREFIX.sub('', subject.strip())
     return LIGHT_FORWARD_SUBJECT.fullmatch(clean)
@@ -814,6 +918,8 @@ def parse(message, attachments, *, allow_body_dispatch=True, morning_light_retry
         'wo': ntp.work_order if ntp else '',
     }, attachments)
     if not (ntp or pid or email_crq or formats.PUSH.search(subject)) and (allow_body_dispatch or morning_light_retry_detail):
+        if allow_body_dispatch and (dispatch := forwarded_port_dispatch(message, attachments, documents)):
+            return dispatch
         if dispatch := forwarded_morning_light_dispatch(message, attachments, documents):
             return dispatch
         if morning_light_retry_detail and not allow_body_dispatch:
@@ -1031,10 +1137,12 @@ def locate(store, item, linked=None):
             if match_crq and item.get('pid') and v.get('Portal Project ID') and item['pid']!=str(v['Portal Project ID']) and not (same_thread and may_correct_typed_id(v,item,'pid')):
                 raise ValueError('CRQ identifier conflicts with the supplied PID.')
             normalize = lambda text: re.sub(r'[^a-z0-9]','',str(text).lower())
-            address = normalized_address(item['address'])
+            address = normalized_address(re.sub(r'\bloop\b','lp',item['address'],flags=re.I) if item.get('_port_dispatch') else item['address'])
             # Legacy rows often have a CRQ in the title but no PID column.
             # Accept only the full extracted address on one unique row; never fuzzy-match.
             canonical_title = title.lower()
+            if item.get('_port_dispatch'):
+                canonical_title = re.sub(r'\bloop\b','lp',canonical_title)
             for long,short in [('road','rd'),('street','st'),('avenue','ave'),('drive','dr'),('court','ct'),('lane','ln'),('highway','hwy')]:
                 canonical_title=re.sub(r'\b'+long+r'\b',short,canonical_title)
             address_pattern=r'(?<![a-z0-9])'+r'[\W_]*'.join(map(re.escape,address))+r'(?![a-z0-9])'
@@ -1295,9 +1403,11 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     if linked:
         if item.get('_body_dispatch'):
             old = linked[3]
-            sites = {normalized_address(m.group()) for m in re.finditer(
-                formats.STREET, str(old.get('Task Name') or ''), re.I)}
-            if (normalized_address(item['address']) not in sites
+            street_pattern = formats.STREET.replace('TRACE|TRCE','TRACE|TRCE|LP|LOOP') if item.get('_port_dispatch') else formats.STREET
+            canonical = lambda value: normalized_address(re.sub(r'\bloop\b','lp',value,flags=re.I)) if item.get('_port_dispatch') else normalized_address(value)
+            sites = {canonical(m.group()) for m in re.finditer(
+                street_pattern, str(old.get('Task Name') or ''), re.I)}
+            if (canonical(item['address']) not in sites
                     or str(old.get('City') or '').strip().casefold() != item['city'].casefold()):
                 raise ValueError('Body dispatch site conflicts with the job on this email chain. Office review required.')
         if found and (found[1],found[2]['id'])!=(linked[1],linked[2]['id']):
