@@ -13,9 +13,13 @@ def initialize(db):
     with db() as c:c.execute('CREATE TABLE IF NOT EXISTS private_billing_closeout_messages (message_key TEXT PRIMARY KEY,mime BLOB NOT NULL,mime_hash TEXT NOT NULL,snapshot TEXT NOT NULL,state TEXT NOT NULL,created_at REAL NOT NULL)')
 
 
+def issued_workbook(name):
+    return bool(re.search(r'work[ _-]*completed.*\.xlsx$',str(name),re.I))
+
+
 def candidate(message,attachments):
     sender=(message.get('from') or {}).get('emailAddress',{}).get('address','').lower()
-    return sender=='jason.mosqueda@firstdigitalsc.com' and any(re.search(r'work[ _-]*completed.*\.xlsx$',str(a.get('name','')),re.I) for a in attachments)
+    return sender=='jason.mosqueda@firstdigitalsc.com' and any(issued_workbook(a.get('name','')) for a in attachments)
 
 
 def validate_message(message,raw):
@@ -71,7 +75,7 @@ def ingest(store,db,message,attachments,key,token):
     retained=BytesParser(policy=policy.default).parsebytes(saved['mime'])
     for part in retained.walk():
         filename=str(part.get_filename() or '')
-        if not re.search(r'work[ _-]*completed.*\.xlsx$',filename,re.I):continue
+        if not issued_workbook(filename):continue
         job=sheets.match_job(filename,available,message.get('subject',''))
         if not job:raise ValueError('No unique job matches '+filename+'. Original retained; no automatic closeout.')
         if job['jobStatus'] not in ('Field complete','Complete','Billed'):raise ValueError('Matched job is not field complete; office review required.')

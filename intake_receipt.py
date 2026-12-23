@@ -1,5 +1,6 @@
 """One receipt per genuinely new intake job; never scans historical jobs."""
 import base64, hashlib, html, json, logging, os, re, urllib.parse
+from urllib.error import HTTPError
 from datetime import datetime, timedelta, timezone
 import mail_automation as mail
 import graph_import as graph
@@ -50,9 +51,15 @@ def finish(store,db,token,jobkey,key,*,expected_route=None):
         if changed!=1:return 'ALREADY_CLAIMED'
         try:
             graph._request('POST',graph.GRAPH_ROOT+'/users/'+urllib.parse.quote(mail.SENDER,safe='')+'/sendMail',token=token,body=base64.b64encode(mail.mime_message(message)),headers={'Content-Type':'text/plain'})
-        except Exception:
-            with db() as c:c.execute("UPDATE intake_receipts SET state='UNCERTAIN',detail='Provider outcome uncertain. Check Sent Items; no automatic resend.' WHERE job_key=?",(jobkey,))
-            return 'UNCERTAIN'
+        except Exception as exc:
+            # These HTTP responses explicitly rejected the request. A timeout or
+            # server error might have followed acceptance and is never retried.
+            failure = exc.__cause__ if isinstance(exc,graph.GraphImportError) else exc
+            rejected = isinstance(failure,HTTPError) and failure.code in (400,401,403,404,413,415,422,429)
+            state, detail = ('REJECTED',f'Microsoft rejected the acknowledgment (HTTP {failure.code}).') if rejected else (
+                'UNCERTAIN','Provider outcome uncertain. Check Sent Items before taking further action.')
+            with db() as c:c.execute('UPDATE intake_receipts SET state=?,detail=? WHERE job_key=?',(state,detail,jobkey))
+            return state
         with db() as c:c.execute("UPDATE intake_receipts SET state='ACCEPTED',detail='Receipt accepted by Microsoft; delivery not confirmed.' WHERE job_key=?",(jobkey,))
         return 'ACCEPTED'
     except Exception:
@@ -108,6 +115,44 @@ def receipt_in_sent(token, jobkey):
     if any(hit.get('internetMessageId') != mid for hit in hits):
         raise ValueError('Sent Items lookup returned an unexpected result.')
     return bool(hits)
+
+
+def office_status(store, db, jobkey, action='status'):
+    """Inspect one receipt; only an explicit pre-send failure can be retried."""
+    initialize(db)
+    with db() as connection:
+        row = connection.execute('SELECT * FROM intake_receipts WHERE job_key=?',(jobkey,)).fetchone()
+    if not row:
+        return {'state':'NOT_RECORDED','detail':'No automatic acknowledgment is recorded for this job.','canRetry':False}
+    state, detail = row['state'], row['detail'] or ''
+    can_retry = state == 'REJECTED' or (state == 'NEEDS_REVIEW' and not row['draft'])
+    if action == 'status' or state == 'VERIFIED_SENT':
+        return {'state':state,'detail':detail,'canRetry':can_retry}
+    token = graph.access_token()
+    if receipt_in_sent(token,jobkey):
+        detail = 'The exact acknowledgment is present in Outlook Sent Items.'
+        with db() as connection:
+            connection.execute("UPDATE intake_receipts SET state='VERIFIED_SENT',detail=? WHERE job_key=?",(detail,jobkey))
+        return {'state':'VERIFIED_SENT','detail':detail,'canRetry':False}
+    if action == 'reconcile':
+        return {'state':state,'detail':detail+' No exact acknowledgment was found in Sent Items.','canRetry':can_retry}
+    if not can_retry:
+        raise ValueError('Retry requires a confirmed rejection or an acknowledgment that never reached Microsoft.')
+    import operations_intake as intake
+    ledger = store.get_sheet(intake.ledger_id(store),force=True)
+    key = row['message_key']
+    matches = [v for record in ledger.get('rows',[]) if (v:=intake.vals(ledger,record)).get('Message Key')==key]
+    if len(matches)!=1 or matches[0].get('State')!='Imported' or matches[0].get('Job Key')!=jobkey:
+        raise ValueError('The original intake must be confirmed before retrying an acknowledgment.')
+    if not intake.retained_import(store,key,jobkey):
+        raise ValueError('The original assignment could not be confirmed on this job.')
+    with db() as connection:
+        claimed = connection.execute("UPDATE intake_receipts SET state='WAITING_SOURCE',detail=? WHERE job_key=? AND message_key=? AND state=?",
+                                     ('Office requested a verified retry.', jobkey,key,state)).rowcount
+    if not claimed:
+        return office_status(store,db,jobkey)
+    finish(store,db,token,jobkey,key)
+    return office_status(store,db,jobkey)
 
 
 def recover_selected(store, db, token, ledger, raw):

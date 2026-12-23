@@ -2095,7 +2095,7 @@ def recognition_retry_due(fields, checked_at):
         return False
 
 
-def intake_alert_detail(db, token, key, message, detail, *, regular=False):
+def intake_alert_detail(db, token, key, message, detail, *, regular=False, job_key=''):
     origin = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').casefold()
     if not re.fullmatch(r'[^@\s]+@(?:graycliffent|charter|spectrum)\.com', origin):
         return detail
@@ -2104,7 +2104,7 @@ def intake_alert_detail(db, token, key, message, detail, *, regular=False):
         return detail
     try:
         from intake_alerts import notify
-        alert = notify(db, token, key, subject, detail, regular=regular)
+        alert = notify(db, token, key, subject, detail, regular=regular, job_key=job_key)
     except Exception:
         alert = 'Delivery could not be confirmed'
     return detail + (' Office alert: '+alert+'.' if alert else '')
@@ -2296,7 +2296,7 @@ def run(store, db):
                     detail='Job and original email saved; existing field status preserved.'
                     if item.get('_format_fallback') and item['type']=='Standard':
                         detail = intake_alert_detail(db, token, key, message,
-                                                     detail+' Job type defaulted to Regular. Change it on the job if needed.', regular=True)
+                                                     detail+' Job type defaulted to Regular. Change it on the job if needed.', regular=True, job_key=jobkey)
                     if key in light_retries:
                         detail = 'Recovered after intake review. ' + detail
                     if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
