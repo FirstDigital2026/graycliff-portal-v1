@@ -1260,16 +1260,17 @@ def thread_match(store, message):
         raise ValueError('This email chain is linked to multiple jobs. Office review required.')
     return matches[0] if matches else None
 
+def subject_key(value):
+    value = re.sub(r'^(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)+', '', str(value).strip(), flags=re.I)
+    return ' '.join(value.casefold().split())
+
+
 def reviewed_cutover_match(store, message):
     """Reuse an office-confirmed, specific cutover subject when Outlook starts a new chain.
 
     This can only select one existing CRQ job; it cannot create a job or learn
     associations from unreviewed mail. Conflicting sites still require review.
     """
-    def subject_key(value):
-        value = re.sub(r'^(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)+', '', str(value).strip(), flags=re.I)
-        return ' '.join(value.casefold().split())
-
     subject = subject_key(message.get('subject', ''))
     if not re.fullmatch(r'cutover\s+[\w\'-]+(?:\s+[\w\'-]+)+', subject):
         return None
@@ -1929,6 +1930,37 @@ def retained_import(store,key,jobkey):
     return any(a.get('name') in review_source_names(key) for a in store.list_row_attachments(sid,matches[0]['id']))
 
 
+def internal_reply_job(store, token, message, imported_sources):
+    """Resolve a split Outlook conversation using a retained source's Message-ID."""
+    sender = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '')
+    subject = str(message.get('subject') or '')
+    if not (re.fullmatch(r'[^@\s]+@firstdigitalsc\.com', sender, re.I) and is_reply_subject(subject)):
+        return ''
+    if 'internetMessageHeaders' not in message:
+        message = graph.get_message_details(token, message['id'])
+    from mail_automation import from_graph
+    route = from_graph(message)
+    if len(route['parents']) != 1 or route['autoSubmitted'] not in ('', 'no'):
+        return ''
+    references = {hashlib.sha256(mid.encode()).hexdigest()
+                  for mid in route['parents'] + route['references']}
+    targets = {imported_sources[key][1] for key in references if key in imported_sources}
+    if len(targets) != 1:
+        return ''
+    jobkey = targets.pop()
+    linked = thread_match(store, message)
+    if linked and jobkey != f'{linked[0].lower()}:{linked[2]["id"]}':
+        return ''
+    if any(imported_sources[key][0] == subject_key(subject) and retained_import(store, key, jobkey)
+           for key in references if key in imported_sources):
+        return jobkey
+    return ''
+
+
+def is_reply_subject(subject):
+    return bool(re.match(r'^\s*(?:\[EXTERNAL\]\s*)*RE:', subject, re.I))
+
+
 def reconcile_confirmed_import(store, ledger_id, values):
     """Clear a failed confirmation only if the job still holds this exact email."""
     key = str(values.get('Message Key',''))
@@ -2086,11 +2118,11 @@ def prewrite_retry_due(fields, checked_at):
         return False
 
 
-def recognition_retry_due(fields, checked_at):
+def recognition_retry_due(fields, checked_at, *, delay_minutes=30):
     try:
         received = datetime.fromisoformat(str(fields.get('Received At')).replace('Z', '+00:00'))
         checked = datetime.fromisoformat(str(fields.get('Last Checked')).replace('Z', '+00:00'))
-        return checked_at - timedelta(hours=72) <= received <= checked_at and checked <= checked_at - timedelta(minutes=30)
+        return checked_at - timedelta(hours=72) <= received <= checked_at and checked <= checked_at - timedelta(minutes=delay_minutes)
     except (ValueError, TypeError):
         return False
 
@@ -2143,6 +2175,10 @@ def run(store, db):
         # held source, and never replay an uncertain portal save automatically.
         ledger=store.get_sheet(sid,force=True)
         reconciled=reconcile_terminal_receipts(store,db,sid,ledger)
+        imported_sources = {str(v['Message Key']): (subject_key(v.get('Subject', '')), str(v['Job Key']))
+                            for row in ledger.get('rows', []) if (v := vals(ledger, row)).get('State') == 'Imported'
+                            and v.get('Message Key') and v.get('Job Key')}
+        imported_subjects = {subject for subject, _ in imported_sources.values()}
         holds={str(v.get('Message Key')):v for row in ledger.get('rows',[]) if (v:=vals(ledger,row)).get('State')=='Needs review' and str(v.get('Message Key')) not in reconciled and str(v.get('Detail','')).startswith(('Incident email contains multiple possible sites.', 'NTP completion date is missing.', 'Email format needs review: no reliable PID, NTP, CRQ or outage subject.', 'Area or job location is missing.'))}
         scope_recovery_keys = spectrum_scope_recovery_keys(ledger)
         holds.update({str(v['Message Key']):v for row in ledger.get('rows',[])
@@ -2156,7 +2192,10 @@ def run(store, db):
                          if (v := vals(ledger, row)).get('Message Key') not in reconciled
                          and morning_light_retry(v, checked_at)}
         holds.update(light_retries)
-        holds = {key: fields for key, fields in holds.items() if recognition_retry_due(fields, checked_at)}
+        holds = {key: fields for key, fields in holds.items() if recognition_retry_due(
+            fields, checked_at, delay_minutes=5 if key in scope_recovery_keys
+            and is_reply_subject(str(fields.get('Subject') or ''))
+            and subject_key(fields['Subject']) in imported_subjects else 30)}
         if holds or prewrite or messages:
             with db() as connection:
                 connection.execute('CREATE TABLE IF NOT EXISTS portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
@@ -2282,25 +2321,44 @@ def run(store, db):
                     parse_options = {'allow_body_dispatch': key not in retry_keys and key not in held_states}
                     if key in light_retries and key in retry_keys:
                         parse_options['morning_light_retry_detail'] = light_retries[key]['Detail'].split(' Office alert:',1)[0]
-                    item = message_item(store, message, attachments, **parse_options)
+                    reply_job = ''
+                    try:
+                        item = message_item(store, message, attachments, **parse_options)
+                    except ValueError as exc:
+                        if str(exc) not in (SPECTRUM_SCOPE_HOLD, BODY_DISPATCH_FORMAT_HOLD):
+                            raise
+                        phase = 'reading documents'
+                        reply_job = internal_reply_job(store, token, message, imported_sources)
+                        phase = 'recognizing job and area'
+                        if not reply_job:
+                            raise
                     phase='saving job and source files'
                     # Do not send late acknowledgments for recovered holds.
                     recovered_replay = key in retry_keys or key in scope_recovery_keys or key in light_retries
-                    jobkey = save_intake_delivery(store, db, token, message, item, attachments, key, stats, recovered_replay)
+                    if reply_job:
+                        # A confirmed reply only adds correspondence to the existing row.
+                        market, row_id = reply_job.split(':', 1)
+                        stats['_saved_job_key'] = jobkey = reply_job
+                        capture_email_files(store, token, message, SEARCH_SHEETS[market.title()], int(row_id), attachments, key)
+                        stats['replies'] += 1
+                    else:
+                        jobkey = save_intake_delivery(store, db, token, message, item, attachments, key, stats, recovered_replay)
                     phase='confirming import'
                     stats['_saved_job_key'] = jobkey
                     with db() as connection:
                         connection.execute('INSERT OR REPLACE INTO operations_mail VALUES (?,?,?)',(key,jobkey,'Imported'))
                         if recovered_replay:
                             connection.execute('UPDATE portal_intake_review SET job_key=? WHERE message_key=?',(jobkey,key))
-                    detail='Job and original email saved; existing field status preserved.'
-                    if item.get('_format_fallback') and item['type']=='Standard':
+                    imported_sources[key] = (subject_key(message.get('subject', '')), jobkey)
+                    detail = ('Reply saved to the existing job using its original email chain.' if reply_job
+                              else 'Job and original email saved; existing field status preserved.')
+                    if not reply_job and item.get('_format_fallback') and item['type']=='Standard':
                         detail = intake_alert_detail(db, token, key, message,
                                                      detail+' Job type defaulted to Regular. Change it on the job if needed.', regular=True, job_key=jobkey)
                     if key in light_retries:
                         detail = 'Recovered after intake review. ' + detail
-                    if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
-                    if key not in scope_recovery_keys:
+                    if not reply_job and stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
+                    if not reply_job and key not in scope_recovery_keys:
                         try:
                             phone = notify_import_assignment(store,jobkey,key)
                             if phone:detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')

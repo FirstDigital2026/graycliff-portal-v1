@@ -181,7 +181,7 @@ def get_message_details(token: str, message_id: str) -> dict[str, Any]:
     user = urllib.parse.quote(mailbox())
     mid = urllib.parse.quote(message_id, safe="")
     query = urllib.parse.urlencode({
-        "$select": "id,subject,receivedDateTime,body,bodyPreview,hasAttachments,internetMessageId,isRead,conversationId,from,toRecipients,ccRecipients",
+        "$select": "id,subject,receivedDateTime,body,bodyPreview,hasAttachments,internetMessageId,internetMessageHeaders,isRead,conversationId,from,toRecipients,ccRecipients",
     })
     result = _request("GET", f"{GRAPH_ROOT}/users/{user}/messages/{mid}?{query}", token=token)
     return result if isinstance(result, dict) else {}

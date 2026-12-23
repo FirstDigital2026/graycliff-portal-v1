@@ -1,7 +1,8 @@
 """Fictional dispatch examples; no production emails or job records."""
 import hashlib, sqlite3, unittest
 from contextlib import ExitStack, contextmanager
-from unittest.mock import Mock, patch
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock, call, patch
 import operations_intake as intake
 import intake_formats as formats
 
@@ -118,8 +119,111 @@ class ReconciliationTests(unittest.TestCase):
     def test_uncertain_portal_claim_is_never_replayed(self):
         self.run_recovery(True)
 
+    def test_split_internal_reply_requires_an_exact_retained_source(self):
+        parent = '<dispatch@example.test>'
+        source_key = hashlib.sha256(parent.encode()).hexdigest()
+        subject = 'No light 9A01E'
+        sources = {source_key: (intake.subject_key('Fw: [EXTERNAL] ' + subject), 'florence:99')}
+        store = Store('Florence', **{'Portal Email Threads': '["original-chain"]'})
+        store.list_row_attachments = Mock(return_value=[{'name': 'Email-' + source_key[:20] + '.eml'}])
+        reply = {
+            'id': 'reply', 'subject': 'Re: [EXTERNAL] FW: ' + subject, 'conversationId': 'reply-chain',
+            'from': {'emailAddress': {'address': 'crew@firstdigitalsc.com'}},
+            'internetMessageHeaders': [
+                {'name': 'In-Reply-To', 'value': '<receipt@example.test>'},
+                {'name': 'References', 'value': parent + ' <receipt@example.test>'},
+            ],
+        }
+        self.assertEqual(intake.internal_reply_job(store, 'fake', reply, sources), 'florence:99')
+        for change in (
+            {'subject': 'FW: ' + subject},
+            {'subject': 'Re: No light at a different node'},
+            {'from': {'emailAddress': {'address': 'sender@example.test'}}},
+            {'internetMessageHeaders': [{'name': 'In-Reply-To', 'value': '<unrelated@example.test>'}]},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(intake.internal_reply_job(store, 'fake', dict(reply, **change), sources), '')
+        conflicting_key = hashlib.sha256(b'<receipt@example.test>').hexdigest()
+        self.assertEqual(intake.internal_reply_job(
+            store, 'fake', reply, {**sources, conflicting_key: (subject.lower(), 'columbia:42')}), '')
+        store.list_row_attachments.return_value = []
+        self.assertEqual(intake.internal_reply_job(store, 'fake', reply, sources), '')
+
+    def test_held_reply_is_saved_once_to_the_existing_job(self):
+        now = datetime.now(timezone.utc)
+        original = '<dispatch@example.test>'
+        original_key = hashlib.sha256(original.encode()).hexdigest()
+        reply_id = '<reply@example.test>'
+        reply_key = hashlib.sha256(reply_id.encode()).hexdigest()
+        source_subject = 'Fw: [EXTERNAL] FW: No light 9A01E'
+        message = {
+            'id': 'reply', 'internetMessageId': reply_id, 'subject': 'Re: [EXTERNAL] FW: No light 9A01E',
+            'receivedDateTime': (now-timedelta(hours=1)).isoformat(), 'conversationId': 'split-chain',
+            'from': {'emailAddress': {'address': 'crew@firstdigitalsc.com'}},
+            'body': {'content': 'They called to say this has been offline since the other splice.'},
+            'internetMessageHeaders': [
+                {'name': 'In-Reply-To', 'value': '<receipt@example.test>'},
+                {'name': 'References', 'value': original + ' <receipt@example.test>'},
+            ],
+        }
+        records = [
+            {'Message Key': original_key, 'Subject': source_subject, 'State': 'Imported', 'Job Key': 'florence:99'},
+            {'Message Key': reply_key, 'Subject': message['subject'], 'State': 'Needs review',
+             'Detail': intake.SPECTRUM_SCOPE_HOLD, 'Received At': message['receivedDateTime'],
+             'Last Checked': (now-timedelta(minutes=6)).isoformat()},
+        ]
+        columns = [{'id': i, 'title': name} for i, name in enumerate(dict.fromkeys(k for row in records for k in row), 1)]
+        ledger = {'columns': columns, 'rows': [
+            {'id': i, 'cells': [{'columnId': col['id'], 'value': values.get(col['title'], '')} for col in columns]}
+            for i, values in enumerate(records, 1)
+        ]}
+        store = Store('Florence', **{'Task Name': '901 Fictional Rd', 'Portal Email Threads': '["original-chain"]'})
+        get_area = store.get_sheet
+        store.get_sheet = lambda sid, **kwargs: ledger if sid == 1 else get_area(sid, **kwargs)
+        files = [{'name': 'Email-' + original_key[:20] + '.eml'}]
+        store.list_row_attachments = Mock(return_value=files)
+        store.attach_file_to_row = Mock(side_effect=lambda *args, **kwargs: files.append({'name': kwargs['filename']}))
+        connection = sqlite3.connect(':memory:')
+        self.addCleanup(connection.close)
+        connection.row_factory = sqlite3.Row
+
+        @contextmanager
+        def db():
+            with connection:
+                yield connection
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict('os.environ', {'RENDER_SERVICE_ID': 'srv-d9p0jflbedkc73ds5tn0'}))
+            for name, result in [('ledger_id', 1), ('seed_imported_threads', None), ('clean_legacy_mail_folders', None)]:
+                stack.enter_context(patch.object(intake, name, return_value=result))
+            for name, result in [('access_token', 'fake'), ('list_recent_messages', []),
+                                 ('message_pages', [[message]]), ('get_message_details', message),
+                                 ('list_attachments', []), ('get_message_mime', b'Subject: A reply\r\n\r\nDispatch already exists.')]:
+                stack.enter_context(patch.object(intake.graph, name, return_value=result))
+            stack.enter_context(patch.object(intake.graph, 'ensure_mail_folder', side_effect=lambda token, name: name))
+            stack.enter_context(patch.object(intake.urllib.request, 'urlopen', return_value=Mock()))
+            stack.enter_context(patch('billing_recaps.sync_sheet'))
+            audit = stack.enter_context(patch.object(intake, 'audit'))
+            move = stack.enter_context(patch.object(
+                intake.graph, 'move_message', side_effect=[intake.graph.GraphImportError('Temporary move failure'), None]))
+            save = stack.enter_context(patch.object(intake, 'save_message'))
+            notify = stack.enter_context(patch.object(intake, 'notify_import_assignment'))
+            with self.assertRaisesRegex(ValueError, 'Spectrum work scope'):
+                intake.message_item(store, message, [], allow_body_dispatch=False)
+            stats = intake.run(store, db)
+            intake.run(store, db)
+            self.assertEqual([stats[name] for name in ('created', 'updated', 'replies')], [0, 0, 1])
+            self.assertEqual(stats['mailMoveDeferred'], 1)
+            self.assertEqual(connection.execute('SELECT job_key,state FROM operations_mail').fetchone()[:],
+                             ('florence:99', 'Imported'))
+            self.assertTrue(any(call.kwargs.get('State') == 'Imported' and call.args[2] == reply_key
+                                for call in audit.call_args_list))
+            store.attach_file_to_row.assert_called_once()
+            self.assertEqual(move.call_args_list, [call('fake', 'reply', 'Imported')] * 2)
+            save.assert_not_called()
+            notify.assert_not_called()
+
     def run_recovery(self, claimed):
-        from datetime import datetime, timedelta, timezone
         message=dict(self.message('Spectrum'),internetMessageId='<fictional-source@example.test>')
         key=hashlib.sha256(message['internetMessageId'].encode()).hexdigest()
         connection=sqlite3.connect(':memory:');connection.row_factory=sqlite3.Row
