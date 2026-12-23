@@ -116,7 +116,7 @@ CRQ_FILE = re.compile(r'\b(?:CRQ|change request|MOP|maintenance window)\b', re.I
 MAP_ADDRESS = re.compile(r"(?im)^[ \t]*(?:job|work|service|site|project)[ \t]+address[ \t]*:[ \t]*(\d{1,6}[^\r\n,]{3,90})(?:,[ \t]*([A-Za-z .'-]+?)[ \t,]+(?:SC|NC)\b)?")
 
 
-def printed_identifiers(documents, street, supplied, attachments=()):
+def printed_identifiers(documents, street, supplied, attachments=(), *, allow_single_labeled_map=False):
     """Use labeled values from the map for this job, then its CRQ paperwork."""
     maps = {kind: set() for kind in PRINT_FIELDS}
     paperwork = set()
@@ -131,7 +131,7 @@ def printed_identifiers(documents, street, supplied, attachments=()):
         same_id = any(supplied.get(kind, '').removeprefix('CRQ') in values for kind, values in matches.items())
         sites = {normalized(m[1]): (m[1].strip(), (m[2] or '').strip().title())
                  for m in MAP_ADDRESS.finditer(text)}
-        if not same_street and not (is_map and same_id):
+        if not same_street and not (is_map and (same_id or (allow_single_labeled_map and sites))):
             continue
         if is_map:
             for kind, values in matches.items():

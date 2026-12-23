@@ -119,6 +119,7 @@ class ReconciliationTests(unittest.TestCase):
         self.run_recovery(True)
 
     def run_recovery(self, claimed):
+        from datetime import datetime, timedelta, timezone
         message=dict(self.message('Spectrum'),internetMessageId='<fictional-source@example.test>')
         key=hashlib.sha256(message['internetMessageId'].encode()).hexdigest()
         connection=sqlite3.connect(':memory:');connection.row_factory=sqlite3.Row
@@ -128,7 +129,9 @@ class ReconciliationTests(unittest.TestCase):
         if claimed:
             connection.execute('CREATE TABLE portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
             connection.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)',(key,'office@example.test',1,''))
-        values={'Message Key':key,'State':'Needs review','Detail':'NTP completion date is missing. Office review required.'}
+        now = datetime.now(timezone.utc)
+        values={'Message Key':key,'State':'Needs review','Detail':'NTP completion date is missing. Office review required.',
+                'Received At':(now-timedelta(hours=1)).isoformat(), 'Last Checked':(now-timedelta(minutes=35)).isoformat()}
         columns=[{'id':i,'title':k} for i,k in enumerate(values,1)]
         ledger={'columns':columns,'rows':[{'id':1,'cells':[{'columnId':c['id'],'value':values[c['title']]} for c in columns]}]}
         store=Mock();store.get_sheet.return_value=ledger

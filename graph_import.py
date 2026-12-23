@@ -166,7 +166,7 @@ def list_recent_messages(token: str, *, top: int = 100, all_pages: bool = False)
         {
             "$top": str(top),
             "$orderby": "receivedDateTime desc",
-            "$select": "id,subject,receivedDateTime,body,bodyPreview,hasAttachments,internetMessageId,isRead,conversationId,from",
+            "$select": "id,subject,receivedDateTime,body,bodyPreview,hasAttachments,internetMessageId,isRead,conversationId,from,sender,toRecipients,ccRecipients",
         }
     )
     url = f"{GRAPH_ROOT}/users/{user}/mailFolders/inbox/messages?{query}"
@@ -306,6 +306,14 @@ def _market_for(city: str, address: str) -> str:
 
 
 
+class DocumentTexts(list):
+    """Readable document evidence and a count of files the reader could not use."""
+
+    def __init__(self):
+        super().__init__()
+        self.unavailable = 0
+
+
 def _pdf_text(data: bytes, *, timeout: float = 12) -> str:
     try:
         # Isolate PDFium from other thread users and bound time spent on
@@ -321,12 +329,13 @@ def _pdf_text(data: bytes, *, timeout: float = 12) -> str:
 
 
 def _candidate_document_texts(attachments: list[dict[str, Any]]) -> list[tuple[str, str]]:
-    docs: list[tuple[str, str]] = []
+    docs = DocumentTexts()
     remaining = 100 * 1024 * 1024
     deadline = time.monotonic() + 36
     for item in attachments:
         timeout = min(12, deadline - time.monotonic())
         if timeout <= 0:
+            docs.unavailable += 1
             break
         if str(item.get('contentType', '')).lower().startswith('image/'):
             continue
@@ -337,16 +346,20 @@ def _candidate_document_texts(attachments: list[dict[str, Any]]) -> list[tuple[s
         lower = filename.lower()
         if lower.endswith(".pdf") or mime_type == "application/pdf":
             if len(data) > remaining:
+                docs.unavailable += 1
                 continue
             remaining -= len(data)
             if text := _pdf_text(data, timeout=timeout):
                 docs.append((filename, text))
+            else:
+                docs.unavailable += 1
         elif lower.endswith(".zip") or mime_type in {"application/zip", "application/x-zip-compressed"}:
             try:
                 with zipfile.ZipFile(io.BytesIO(data)) as archive:
                     for member in archive.infolist():
                         timeout = min(12, deadline - time.monotonic())
                         if timeout <= 0:
+                            docs.unavailable += 1
                             break
                         if member.is_dir() or not member.filename.lower().endswith(".pdf") or member.file_size > remaining:
                             continue
@@ -354,11 +367,14 @@ def _candidate_document_texts(attachments: list[dict[str, Any]]) -> list[tuple[s
                         try:
                             raw = archive.read(member)
                         except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error):
+                            docs.unavailable += 1
                             continue
                         if text := _pdf_text(raw, timeout=timeout):
                             docs.append((member.filename, text))
+                        else:
+                            docs.unavailable += 1
             except (zipfile.BadZipFile, NotImplementedError, OSError, RuntimeError):
-                continue
+                docs.unavailable += 1
     return docs
 
 
