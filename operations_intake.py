@@ -1147,6 +1147,27 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, morni
         if fillin:
             item.update(fillin)
     except ValueError as exc:
+        # A manually approved, scheduled Standard job can already carry this exact
+        # source key and conversation. Retain the original email and files on it
+        # even when quoted history triggers the outage resolution guard. Never
+        # use this path to create a job, assign an on-call tech, or reopen a job.
+        original_key = hashlib.sha256(str(message.get('internetMessageId') or message.get('id','')).encode()).hexdigest()
+        if (str(exc) == LIGHT_RESOLUTION_HOLD and morning_light_retry_detail == LIGHT_RESOLUTION_HOLD
+                and linked and light_forward_subject(str(message.get('subject','')))):
+            old = linked[3]
+            origin = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').casefold()
+            if (re.fullmatch(r'[^@\s]+@graycliffent\.com', origin)
+                    and old.get('Portal Intake Key') == original_key
+                    and old.get('Portal Job Type') == 'Standard'
+                    and old.get('Portal Planned Date')
+                    and str(old.get('Status','')).strip().casefold() == 'not started'
+                    and linked[0] == 'Florence'):
+                item = {'pid':str(old.get('Portal Project ID','')), 'wo':str(old.get('Portal Work Order','')),
+                        'address':str(old.get('Task Name','')), 'city':str(old.get('City','')),
+                        'market':linked[0], 'ntp_due':'', 'type':'Standard', 'subject':str(message.get('subject','')),
+                        'body':graph._plain_text((message.get('body') or {}).get('content','')), 'incident_id':''}
+                item['email_deadline'] = email_deadlines.completion_deadline(message, item['body'])
+                return item
         if str(exc).startswith(('Incident email contains multiple possible sites.', 'Multiple explicit MST service sites.')):
             subject=str(message.get('subject',''))
             incident=formats.incident_id(subject)
