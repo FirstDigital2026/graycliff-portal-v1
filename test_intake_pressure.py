@@ -18,6 +18,56 @@ def message(subject, body, sender='coordinator@graycliffent.com'):
 
 
 class IntakePressureTests(unittest.TestCase):
+    def test_unknown_subject_uses_the_labeled_job_map_as_regular(self):
+        source = message('Can you get this one?', 'Please dispatch the attached assignment.\n119 Main St, Columbia, SC 29201')
+        docs = [('Marked Maps.pdf', 'Spectrum\nSite Address: 119 Maine St, Columbia SC 29201\nPRISM ID: 7123001')]
+        with patch.object(intake.graph, '_candidate_document_texts', return_value=docs), \
+             patch.object(intake, 'thread_match', return_value=None):
+            item = intake.message_item(Mock(), source, [])
+            self.assertEqual((item['type'], item['address'], item['market'], item['pid']),
+                             ('Standard', '119 Maine St', 'Columbia', '7123001'))
+            self.assertTrue(item['_format_fallback'])
+            self.assertIsNone(intake.verified_regular_assignment(message('FYI', 'For your information.'), [], docs))
+            self.assertIsNone(intake.verified_regular_assignment(message('Canceled assignment', 'Please hold off.'), [], docs))
+            conflict = docs + [('Other Map.pdf', 'Spectrum\nService Address: 120 Maine St, Columbia SC 29201')]
+            with self.assertRaisesRegex(ValueError, 'different labeled job addresses'):
+                intake.verified_regular_assignment(source, [], conflict)
+
+    def test_unreadable_map_is_a_document_failure_instead_of_a_format_hold(self):
+        docs = intake.graph.DocumentTexts()
+        docs.unavailable = 1
+        with patch.object(intake.graph, '_candidate_document_texts', return_value=docs), \
+             patch.object(intake, 'thread_match', return_value=None), patch.object(intake, 'reviewed_cutover_match', return_value=None):
+            with self.assertRaises(intake.IncompleteIntakeEvidence):
+                intake.message_item(Mock(), message('New assignment', 'Please dispatch the attached assignment.'), [])
+
+    def test_stable_review_cooldown_and_internal_alert_deduplication(self):
+        from datetime import datetime, timedelta, timezone
+        import json
+        import intake_alerts
+        now = datetime.now(timezone.utc)
+        fields = {'Received At':(now-timedelta(hours=1)).isoformat(), 'Last Checked':(now-timedelta(minutes=5)).isoformat()}
+        self.assertFalse(intake.recognition_retry_due(fields,now))
+        fields['Last Checked'] = (now-timedelta(minutes=31)).isoformat()
+        self.assertTrue(intake.recognition_retry_due(fields,now))
+        conn = sqlite3.connect(':memory:')
+        with patch.object(intake_alerts.graph, '_request') as send:
+            self.assertEqual(intake_alerts.notify(lambda:conn,'token','source','Work order','Check location'), 'Accepted')
+            self.assertIsNone(intake_alerts.notify(lambda:conn,'token','source','Work order','Check location'))
+            send.assert_called_once()
+            recipients = json.loads(send.call_args.kwargs['body'])['message']['toRecipients']
+            self.assertEqual(recipients, [{'emailAddress': {'address': 'jason.mosqueda@firstdigitalsc.com'}}])
+
+    def test_billing_typo_requires_the_same_verified_pid_and_house_number(self):
+        from financial_spreadsheets import match_job
+        job = {'title':'9000021 · 120 TESTMONT ST'}
+        attachment = 'Work Completed Spreadsheet (120 Testmontt St).xlsx'
+        subject = 'Re: [EXTERNAL] Re: 9000021 120 Testmont St Aiken SC'
+        self.assertEqual(match_job(attachment,[job],subject),job)
+        self.assertIsNone(match_job(attachment,[job],'Re: Billing'))
+        self.assertIsNone(match_job(attachment,[job],subject.replace('9000021','9000022')))
+        self.assertIsNone(match_job(attachment.replace('120','121'),[job],subject))
+
     def test_current_coordinator_work_type_and_document_location(self):
         site = '7123240 1340 Test Rd'
         attachments = [{'name': 'Design.pdf'}]

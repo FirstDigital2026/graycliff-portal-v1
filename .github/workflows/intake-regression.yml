@@ -128,7 +128,10 @@ jobs:
           conn.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)', (inbox_key, 'office', 1, 'PENDING:florence:42'))
           conn.commit()
           mail = [{'id': 'pending-id', 'internetMessageId': 'inbox-pending'}, {'id': 'fresh-id', 'internetMessageId': 'fresh-inbox'}]
-          ledger = {'rows': [{'Message Key': older, 'State': 'Needs review', 'Detail': 'Area or job location is missing.'}]}
+          check_time = intake.datetime.now(intake.timezone.utc)
+          ledger = {'rows': [{'Message Key': older, 'State': 'Needs review', 'Detail': 'Area or job location is missing.',
+                              'Received At': (check_time - intake.timedelta(hours=1)).isoformat(),
+                              'Last Checked': (check_time - intake.timedelta(minutes=35)).isoformat()}]}
           for next_link in ['', page_two.replace('/review/', '/unexpected/'), page_two]:
               conn.execute('DELETE FROM operations_mail WHERE message_key=?', (fresh_key,))
               conn.commit()

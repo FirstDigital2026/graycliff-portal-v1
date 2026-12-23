@@ -109,6 +109,28 @@ def _street_address(text):
     return match[1],locality
 
 
+def _verified_street_typo(left, right):
+    """Allow one mistyped letter only with a separately verified PID."""
+    left_street, left_city = left
+    right_street, right_city = right
+    if left_city and right_city and left_city != right_city:
+        return False
+    left_parts, right_parts = left_street.split(), right_street.split()
+    if len(left_parts) != len(right_parts) or len(left_parts) < 3:
+        return False
+    if left_parts[0] != right_parts[0] or left_parts[-1] != right_parts[-1]:
+        return False
+    differences = [(a,b) for a,b in zip(left_parts,right_parts) if a != b]
+    if len(differences) != 1:
+        return False
+    a,b = sorted(differences[0],key=len)
+    if not (a.isalpha() and b.isalpha() and len(a) >= 5):
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x,y in zip(a,b)) == 1
+    return len(b) == len(a) + 1 and any(b[:i]+b[i+1:] == a for i in range(len(b)))
+
+
 def match_job(filename,jobs,subject=''):
     name=re.sub(r'\.xlsx$','',filename,flags=re.I)
     parens=re.search(r'\((.+)\)',name)
@@ -118,6 +140,10 @@ def match_job(filename,jobs,subject=''):
     name=re.sub(r'\b(?:cell tower|event)\b','',name).strip()
     if not name:return None
     file_refs,email_refs=_references(name),_references(normalized(subject))
+    main_subject = re.sub(r'^(?:(?:re|fw|fwd):\s*|\[external\]\s*)+', '', subject.strip(), flags=re.I)
+    leading_pid = re.match(r'^(\d{7,12})\s+(?=\d{1,6}\s)', main_subject)
+    if leading_pid:
+        email_refs['pid'].add(leading_pid[1])
     if _conflicting_references(file_refs,email_refs):return None
     address=_street_address(name)
     confirmed_node=''
@@ -138,6 +164,8 @@ def match_job(filename,jobs,subject=''):
             street==address[0] and (not locality or not address[1] or locality==address[1])
             for street,locality in job_addresses
         ))
+        if address and len(email_refs['pid']) == 1 and email_refs['pid'] <= refs['pid'] and not same_address:
+            same_address = any(_verified_street_typo(address, stored) for stored in job_addresses)
         if address and job_addresses and not same_address:continue
         exact_title=name==title or name in parts
         # A CRQ in the workbook can identify a job directly. A PID from the
