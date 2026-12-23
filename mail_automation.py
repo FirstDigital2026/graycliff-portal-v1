@@ -54,6 +54,27 @@ def install(app,store,db):
         expected=hmac.new(key.encode(),canonical.encode(),hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected,request.headers.get('X-FDGC-Signature',''))
 
+    attention_path = '/api/portal/office-attention'
+
+    @app.post(attention_path)
+    def office_attention():
+        if not authorized(attention_path):
+            return jsonify({'error':'Unauthorized'}),403
+        if os.getenv('RENDER_SERVICE_ID','')!=OWNER_SERVICE:
+            return jsonify({'error':'Office attention is unavailable on this service.'}),503
+        payload = request.get_json(silent=True)
+        if not isinstance(payload,dict):
+            return jsonify({'error':'Invalid office request.'}),400
+        from office_attention import handle
+        try:
+            return jsonify(handle(store,db,payload))
+        except PermissionError as exc:
+            return jsonify({'error':str(exc)}),403
+        except ValueError as exc:
+            return jsonify({'error':str(exc)}),400
+        except Exception:
+            return jsonify({'error':'The connected service did not confirm this action. Refresh to verify the current state.'}),503
+
     recovery_path='/api/portal/completion-email'
 
     @app.post(recovery_path)

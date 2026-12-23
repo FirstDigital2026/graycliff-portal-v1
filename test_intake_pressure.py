@@ -43,7 +43,8 @@ class IntakePressureTests(unittest.TestCase):
 
     def test_stable_review_cooldown_and_internal_alert_deduplication(self):
         from datetime import datetime, timedelta, timezone
-        import json
+        from email import policy
+        from email.parser import BytesParser
         import intake_alerts
         now = datetime.now(timezone.utc)
         fields = {'Received At':(now-timedelta(hours=1)).isoformat(), 'Last Checked':(now-timedelta(minutes=5)).isoformat()}
@@ -52,11 +53,58 @@ class IntakePressureTests(unittest.TestCase):
         self.assertTrue(intake.recognition_retry_due(fields,now))
         conn = sqlite3.connect(':memory:')
         with patch.object(intake_alerts.graph, '_request') as send:
-            self.assertEqual(intake_alerts.notify(lambda:conn,'token','source','Work order','Check location'), 'Accepted')
-            self.assertIsNone(intake_alerts.notify(lambda:conn,'token','source','Work order','Check location'))
+            key = 'a'*64
+            self.assertEqual(intake_alerts.notify(lambda:conn,'token',key,'Work order','Check location'), 'Accepted')
+            self.assertIsNone(intake_alerts.notify(lambda:conn,'token',key,'Work order','Check location'))
             send.assert_called_once()
-            recipients = json.loads(send.call_args.kwargs['body'])['message']['toRecipients']
-            self.assertEqual(recipients, [{'emailAddress': {'address': 'jason.mosqueda@firstdigitalsc.com'}}])
+            sent = BytesParser(policy=policy.default).parsebytes(base64.b64decode(send.call_args.kwargs['body']))
+            self.assertEqual([a.addr_spec for a in sent['To'].addresses],['jason.mosqueda@firstdigitalsc.com'])
+            self.assertIsNone(sent['Cc'])
+            self.assertIsNone(sent['Bcc'])
+            self.assertEqual(str(sent['Message-ID']), intake_alerts.alert_id(key))
+            self.assertIn('?review='+key,sent.get_content())
+            send.return_value={'value':[{'internetMessageId':intake_alerts.alert_id(key), 'toRecipients':[{'emailAddress':{'address':intake_alerts.RECIPIENT}}]}]}
+            self.assertEqual(intake_alerts.status(lambda:conn,key,'token'),'Verified in Sent Items')
+
+    def test_office_acknowledgment_never_retries_an_uncertain_send(self):
+        import intake_receipt
+        conn = sqlite3.connect(':memory:')
+        conn.row_factory = sqlite3.Row
+        db = lambda:conn
+        job = 'florence:9001'
+        intake_receipt.reserve(db,job,'a'*64)
+        conn.execute("UPDATE intake_receipts SET state='UNCERTAIN',detail='Response lost' WHERE job_key=?",(job,))
+        with patch.object(intake_receipt.graph,'access_token',return_value='token'), \
+             patch.object(intake_receipt,'receipt_in_sent',return_value=False) as lookup, \
+             patch.object(intake_receipt,'finish') as send:
+            with self.assertRaisesRegex(ValueError,'confirmed rejection'):
+                intake_receipt.office_status(Mock(),db,job,'retry')
+            send.assert_not_called()
+            lookup.return_value=True
+            self.assertEqual(intake_receipt.office_status(Mock(),db,job,'reconcile')['state'],'VERIFIED_SENT')
+            send.assert_not_called()
+
+    def test_billing_queue_supplies_existing_match_without_sending_mail(self):
+        import office_attention as attention
+        import financial_workflow
+        conn = sqlite3.connect(':memory:')
+        db = lambda:conn
+        class Store:
+            pass
+        source={'id':'source','subject':'9001000 · 111 Example Rd','receivedDateTime':'2026-12-23T18:00:00Z'}
+        with self.assertRaises(PermissionError):
+            attention.handle(Store(),db,{'action':'billing_list','role':'lead'})
+        financial_workflow.initialize(db)
+        attention.billing_closeout.initialize(db)
+        key=attention.mailbox_key(source)
+        financial_workflow.record(db,key,'Issued billing','Needs attention','No unique workbook match.')
+        with patch.object(attention.graph,'list_attachment_metadata',return_value=[{'name':'Work Completed Spreadsheet (111 Example Rd).xlsx'}]), \
+             patch.object(attention.billing_closeout,'jobs',return_value=[{'jobKey':'florence:21','title':'9001000 · 111 Example Rd'}]), \
+             patch.object(attention.billing_closeout,'ingest') as ingest:
+            row=attention.billing_match(Store(),db,'token',key,[source])
+            self.assertEqual(row['matches'],[{'key':'florence:21','title':'9001000 · 111 Example Rd'}])
+            self.assertEqual(row['detail'],'No unique workbook match.')
+            ingest.assert_not_called()
 
     def test_billing_typo_requires_the_same_verified_pid_and_house_number(self):
         from financial_spreadsheets import match_job
