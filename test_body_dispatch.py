@@ -83,6 +83,95 @@ class BodyDispatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Outside or mixed Spectrum scope'):
             intake.message_item(Mock(), message(forwarded(REQUEST+' Lumos is the owner.')), [])
 
+class MorningLightDispatchTests(unittest.TestCase):
+    rawhide = '8349000000000001 42 Example Ct, Nichols, SC Node 2B09E'
+    oliver = 'No light Low light 2B04E'
+
+    def night_forward(self, subject, dispatch, report, history='', opening='Another one for in the morning'):
+        return message(
+            f'{opening}\n\nFrom: Coordinator <dispatch@spectrum.com>\n'
+            f'Subject: RE: {subject}\n\nAdding Graycliff.\n\n'
+            f'From: Lead <lead@spectrum.com>\nSubject: FW: {subject}\n\n{dispatch}\n\n'
+            f'From: Technician\n <tech@spectrum.com>\nSubject: {subject}\n\n{report}\n\n{history}',
+            subject='Fw: [EXTERNAL] RE: '+subject,
+        )
+
+    def oliver_forward(self, history=''):
+        return self.night_forward(self.oliver, 'Can you get this one over to the contractors to work.',
+                                  'No light/low light\n2B04E\n53 Sample Rd Hamer SC 29547', history)
+
+    def test_morning_assignment_uses_stated_service_site_and_node_map(self):
+        email = self.night_forward(self.rawhide, 'Can we get someone there first thing in the morning.',
+                                   'Low Light/No Light\nNode 2B09E\n42 Example Ct, Nichols, SC',
+                                   opening='They are asking to just get on it in the morning.')
+        docs = [('packet.pdf', '2B09E_A\nSplice design')]
+        for html in (False, True):
+            with self.subTest(html=html):
+                if html:
+                    from html import escape
+                    source = email['body']['content']
+                    email['body'] = dict(contentType='html', content=''.join(
+                        '<div>'+escape(line)+'</div>' for line in source.splitlines()))
+                item = intake.parse(email, [], documents=docs)
+                self.assertEqual((item['address'], item['city'], item['market'], item['type']),
+                                 ('42 Example Ct', 'Nichols', 'Florence', 'Outage'))
+                self.assertEqual(item['pid'], '')
+                self.assertTrue(item['_defer_on_call'])
+
+    def test_older_restoration_for_a_different_address_does_not_close_dispatch(self):
+        history = (
+            'From: Tech <tech@spectrum.com>\nSubject: Re: jobs\n\n'
+            '8349000000000002 53 Sample Rd\nUnable to get customer online.\n'
+            'Resolution refer to maintenance\n\n'
+            'From: Tech <tech@spectrum.com>\nSubject: Re: jobs\n\n'
+            '8349000000000003 99 Earlier Ct\nRestored dial tone.\n'
+        )
+        email = self.oliver_forward(history)
+        docs = [('packet.pdf', '2B04E_A')]
+        item = intake.parse(email, [], documents=docs)
+        self.assertEqual((item['address'], item['city'], item['market']), ('53 Sample Rd', 'Hamer', 'Florence'))
+        self.assertNotIn('99 Earlier Ct', item['_incident_check_body'])
+        self.assertIn('99 Earlier Ct', item['body'])
+        with patch.object(intake, 'thread_match', return_value=None), patch.object(intake, 'locate', return_value=None), \
+                patch.object(intake, 'ensure_columns'), patch.object(intake, 'write', return_value={'id': 42}) as write:
+            store = Mock()
+            store.get_sheet.return_value = {'rows': []}
+            _, sid, row, _, _ = intake.save_job_row(store, email, item, 'a'*64, {'created':0}, None)
+            self.assertEqual((sid, row['id']), (intake.AREA['Florence'], 42))
+            write.assert_called_once()
+            store.list_sheets.assert_not_called()
+
+    def test_same_site_restoration_and_conflicting_locations_remain_held(self):
+        restored = ('From: Tech <tech@spectrum.com>\nSubject: Re: jobs\n\n'
+                    '8349000000000002 53 Sample Rd\nService restored.')
+        with self.assertRaisesRegex(ValueError, 'includes a resolution'):
+            intake.parse(self.oliver_forward(restored), [], documents=[('packet.pdf', '2B04E_A')])
+        email = self.night_forward(self.rawhide, 'Can we get someone there first thing in the morning.',
+                                   'No light\n999 Other Rd, Nichols, SC')
+        with self.assertRaisesRegex(ValueError, 'conflicting service locations'):
+            intake.parse(email, [], documents=[('packet.pdf', '2B09E_A')])
+
+    def test_recent_retry_uses_existing_no_acknowledgment_path(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 23, 2, tzinfo=timezone.utc)
+        email = self.oliver_forward()
+        hold = {'State':'Needs review', 'Detail':intake.LIGHT_RESOLUTION_HOLD,
+                'Subject':email['subject'], 'Received At':'2026-12-23T01:15:00Z'}
+        self.assertTrue(intake.morning_light_retry(hold, now))
+        self.assertFalse(intake.morning_light_retry(dict(hold, **{'Job Key':'florence:42'}), now))
+        self.assertFalse(intake.morning_light_retry(dict(hold, **{'Received At':'2026-12-21T01:00:00Z'}), now))
+        item = intake.parse(email, [], documents=[('packet.pdf','2B04E_A')], allow_body_dispatch=False,
+                            morning_light_retry_detail=hold['Detail'])
+        with patch.object(intake, 'save_message', return_value='florence:42') as save:
+            db, stats = Mock(), {}
+            self.assertEqual(intake.save_intake_delivery(None, db, 'token', email, item, [], 'key', stats, True),
+                             'florence:42')
+            save.assert_called_once_with(None, 'token', email, item, [], 'key', stats, retry_db=db)
+        for invalid in ([], [('packet.pdf','2B09E_A')]):
+            with self.subTest(documents=invalid), self.assertRaisesRegex(ValueError, 'includes a resolution'):
+                intake.parse(email, [], documents=invalid, allow_body_dispatch=False,
+                             morning_light_retry_detail=hold['Detail'])
+
 
 if __name__ == '__main__':
     unittest.main()

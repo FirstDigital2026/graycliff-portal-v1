@@ -612,6 +612,139 @@ def body_dispatch(message):
             'subject':subject, 'body':source, 'incident_id':'', '_body_dispatch':True}
 
 
+LIGHT_FORWARD_SUBJECT = re.compile(
+    r'(?:(?P<account>8349\d{12})[ \t]+(?P<site>'+formats.STREET+r')\s*,\s*'
+    r'(?P<city>[A-Za-z][A-Za-z .\x27-]{1,34})\s*,\s*SC\s+Node\s+(?P<site_node>\d[A-Z]\d{1,3}E)'
+    r'|(?:no[ /-]+light(?:[ /-]+low[ /-]+light)?|low[ /-]+light)\s+(?P<node>\d[A-Z]\d{1,3}E))',
+    re.I,
+)
+LIGHT_FORWARD_PREFIX = re.compile(r'^(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)+', re.I)
+LIGHT_MORNING_HANDOFF = re.compile(
+    r'(?:another one for (?:in )?the morning|they are asking to (?:just )?get on it in the morning)[.!]?',
+    re.I,
+)
+LIGHT_DISPATCH_SITE = re.compile(
+    r'(?m)^[ \t]*(?P<site>'+formats.STREET.replace(r'\s', r'[ \t]')+r')'
+    r'[ \t,]+(?P<city>[A-Za-z][A-Za-z .\x27-]{1,34}?)[ \t,]+SC'
+    r'(?:[ \t]+\d{5}(?:-\d{4})?)?[ \t.]*$', re.I,
+)
+LIGHT_FORWARD_HEADER = re.compile(
+    r'(?im)^[ \t]*From:[ \t]*([^\r\n]+(?:\n[ \t]*[<\[][^\r\n]+)?)',
+)
+LIGHT_FORWARD_SUBJECT_LINE = re.compile(
+    r'(?im)^[ \t]*Subject:[ \t]*([^\r\n]+)(?:\n[ \t]*(\d[A-Z]\d{1,3}E)[ \t]*\n)?',
+)
+LIGHT_STATUS = re.compile(r'\b(?:no|low)[ /-]+light\b', re.I)
+LIGHT_RESOLUTION_HOLD = 'Incident thread includes a resolution. Review before opening another active outage.'
+
+
+def light_forward_subject(subject):
+    clean = LIGHT_FORWARD_PREFIX.sub('', subject.strip())
+    return LIGHT_FORWARD_SUBJECT.fullmatch(clean)
+
+
+def forwarded_morning_light_dispatch(message, attachments, documents):
+    """Use a current Graycliff handoff and the Spectrum thread for the same mapped node."""
+    subject = str(message.get('subject') or '')
+    match = light_forward_subject(subject)
+    if not match or not re.match(r'^(?:FW|FWD):', subject.strip(), re.I):
+        return None
+    origin = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').casefold()
+    sender = str(((message.get('sender') or {}).get('emailAddress') or {}).get('address') or '').casefold()
+    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', origin) or (sender and sender != origin):
+        return None
+    node = (match['site_node'] or match['node']).upper()
+    map_node = re.compile(r'(?m)^[ \t]*'+re.escape(node)+r'_A[ \t]*$', re.I)
+    if not any(name.lower().endswith('.pdf') and map_node.search(text) for name, text in documents):
+        return None
+
+    payload = message.get('body') or {}
+    raw = str(payload.get('content') or '')
+    if len(raw) > 200_000:
+        return None
+    if str(payload.get('contentType') or '').lower() == 'html':
+        raw = graph._plain_text(re.sub(r'</(?:div|li|tr)>|<(?:hr|blockquote)\b[^>]*>', '\n', raw, flags=re.I))
+    source = raw.replace('\r\n', '\n').replace('**', '')
+    headers = list(LIGHT_FORWARD_HEADER.finditer(source))
+    if not headers:
+        return None
+    top = source[:headers[0].start()]
+    opening = re.split(r'\n[ \t]*\n|\n[ \t]*Get Outlook', top.strip(), maxsplit=1)[0]
+    if not LIGHT_MORNING_HANDOFF.fullmatch(opening) or BODY_DISPATCH_STOP.search(top):
+        return None
+
+    matching = []
+    other = []
+    for i, header in enumerate(headers):
+        if not re.search(r'\b[A-Z0-9._%+-]+@(?:spectrum|charter)\.com\b', header[1], re.I):
+            if i == 0:
+                return None
+            continue
+        end = headers[i+1].start() if i+1 < len(headers) else len(source)
+        block = source[header.end():end]
+        title = LIGHT_FORWARD_SUBJECT_LINE.search(block)
+        if not title:
+            if i == 0:
+                return None
+            continue
+        parts = light_forward_subject(' '.join(value for value in title.groups() if value))
+        matches = parts and tuple((value or '').casefold() for value in parts.groups()) == tuple(
+            (value or '').casefold() for value in match.groups())
+        request = block[title.end():]
+        if i == 0 and (not matches or not re.search(r'\badding\s+graycliff\b', request, re.I)):
+            return None
+        (matching if matches else other).append(request)
+    dispatch = '\n'.join(matching)
+    # A node label alone never establishes authorization, the diagnosis or the job site.
+    if (not LIGHT_STATUS.search(dispatch)
+            or not re.search(r'\b(?:get\s+(?:someone\s+there|the\s+contractors?\s+(?:engaged|to\s+work))|'
+                             r'(?:over|send)\s+to\s+the\s+contractors?\s+to\s+work)\b', dispatch, re.I)):
+        return None
+    sites = {(normalized_address(site['site']),site['city'].casefold()):
+             (site['site'],site['city'].title()) for site in LIGHT_DISPATCH_SITE.finditer(dispatch)}
+    if match['site']:
+        subject_site = (normalized_address(match['site']),match['city'].casefold())
+        if sites and set(sites) != {subject_site}:
+            raise ValueError('Forwarded light dispatch has conflicting service locations. Office review required.')
+        sites[subject_site] = (match['site'],match['city'].title())
+    if len(sites) != 1:
+        return None
+    (street, town), (address, city) = next(iter(sites.items()))
+    printed = evidence.printed_identifiers(documents, address, {}, attachments)
+    if ((printed.get('address') and normalized_address(printed['address']) != street)
+            or (printed.get('city') and printed['city'].casefold() != town)):
+        raise ValueError('Forwarded light dispatch conflicts with the attached job location. Office review required.')
+    related = [block for block in other if any(
+        normalized_address(site.group()) == street for site in re.finditer(r'\b'+formats.STREET+r'(?![A-Za-z0-9])', block, re.I))]
+    incident_text = '\n'.join((opening, dispatch, *related))
+    if BODY_DISPATCH_STOP.search(incident_text) or formats.resolved_incident(incident_text):
+        raise ValueError(LIGHT_RESOLUTION_HOLD)
+    market = 'Florence' if town == 'nichols' else (
+        formats.EXTRA_CITIES.get(town) or graph._market_for(city, ''))
+    if not market:
+        return None
+    return {'pid':printed.get('pid',''), 'wo':printed.get('wo',''),
+            'address':printed.get('address', address), 'city':city, 'market':market,
+            'ntp_due':'', 'type':'CRQ' if printed.get('crq_id') else 'Outage',
+            'crq_id':printed.get('crq_id',''), 'subject':subject, 'body':source,
+            'incident_id':'', 'printed_identifiers':printed, '_body_dispatch':True,
+            '_incident_check_body':incident_text, '_defer_on_call':True}
+
+
+def morning_light_retry(fields, checked_at):
+    if (fields.get('State') != 'Needs review' or fields.get('Job Key')
+            or fields.get('Detail') not in {BODY_DISPATCH_FORMAT_HOLD, LIGHT_RESOLUTION_HOLD}):
+        return False
+    subject = str(fields.get('Subject') or '')
+    if not re.match(r'^(?:FW|FWD):', subject.strip(), re.I) or not light_forward_subject(subject):
+        return False
+    try:
+        received = datetime.fromisoformat(str(fields.get('Received At')).replace('Z', '+00:00'))
+        return checked_at - timedelta(hours=24) <= received <= checked_at
+    except (ValueError, TypeError):
+        return False
+
+
 GREENFIELD_SUBJECT = re.compile(r'(?P<pid>\d{7,12})[ \t]+[A-Za-z][\w .&\x27-]*?,?[ \t]+SC[ \t]+Greenfield', re.I)
 GREENFIELD_TEMP = re.compile(
     r'(?:^|[.!?;,]\s+)(?:please\s+|(?:all\s+)?(?:we|you)\s+(?:only\s+)?need\s+to\s+(?:do\s+is\s+)?)?'
@@ -663,7 +796,7 @@ def greenfield_temporary_assignment(message, attachments, documents, subject, bo
             'printed_identifiers':printed, 'verified_work_package':True}
 
 
-def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
+def parse(message, attachments, *, allow_body_dispatch=True, morning_light_retry_detail='', documents=None):
     subject = str(message.get('subject',''))
     body = graph._plain_text((message.get('body') or {}).get('content',''))
     ntp = graph.parse_recognized_ntp(message)
@@ -680,6 +813,11 @@ def parse(message, attachments, *, allow_body_dispatch=True, documents=None):
         'pid': pid[1] if pid else (ntp.prism if ntp else ''), 'crq_id': email_crq,
         'wo': ntp.work_order if ntp else '',
     }, attachments)
+    if not (ntp or pid or email_crq or formats.PUSH.search(subject)) and (allow_body_dispatch or morning_light_retry_detail):
+        if dispatch := forwarded_morning_light_dispatch(message, attachments, documents):
+            return dispatch
+        if morning_light_retry_detail and not allow_body_dispatch:
+            raise ValueError(morning_light_retry_detail)
     approval = formats.current_crq(message, body)
     category = approval.get('type') or category_for_message(subject, body)
     if category == 'Standard':
@@ -996,7 +1134,7 @@ def reviewed_cutover_match(store, message):
     return market, AREA[market], row, old
 
 
-def message_item(store, message, attachments, *, allow_body_dispatch=True):
+def message_item(store, message, attachments, *, allow_body_dispatch=True, morning_light_retry_detail=''):
     documents = graph._candidate_document_texts(attachments)
     fillin = spectrum_market_fillin(message, attachments, documents)
     confirmed_scope = spectrum_scope(message, attachments, fillin=fillin or False, documents=documents)
@@ -1004,7 +1142,8 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True):
     incident_target = None
     greenfield_target = None
     try:
-        item = parse(message, attachments, allow_body_dispatch=allow_body_dispatch, documents=documents)
+        item = parse(message, attachments, allow_body_dispatch=allow_body_dispatch,
+                     morning_light_retry_detail=morning_light_retry_detail, documents=documents)
         if fillin:
             item.update(fillin)
     except ValueError as exc:
@@ -1165,8 +1304,8 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         market = item['market']
         if market not in AREA or not item['address']:
             raise ValueError('Area or job location is missing. Office review required before releasing to techs.')
-        if item['type']=='Outage' and formats.resolved_incident(item['body']):
-            raise ValueError('Incident thread includes a resolution. Review before opening another active outage.')
+        if item['type']=='Outage' and formats.resolved_incident(item.get('_incident_check_body', item['body'])):
+            raise ValueError(LIGHT_RESOLUTION_HOLD)
         sid = AREA[market]
         row,old = None,{}
     authority = {kind:value for kind,value in (item.get('printed_identifiers') or {}).items() if kind in ('pid','wo','crq_id')}
@@ -1231,7 +1370,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             values.update({'Task Name':(item['pid']+' · ' if item['pid'] else '')+item['address'],
                            'City':item['city'],'Portal Intake Key':key,'Portal Incident ID':incident,
                            'Notes':'Email intake: '+item['subject']+planning_note+'\n'+item['body'][:3000]})
-            if jobtype=='Outage':
+            if jobtype=='Outage' and not item.get('_defer_on_call'):
                 from zoneinfo import ZoneInfo
                 today = datetime.now(ZoneInfo('America/New_York')).strftime('%Y-%m-%dT%H:%M')
                 roster = [s for s in store.list_sheets() if s['name']=='Graycliff On Call Rotation']
@@ -1728,6 +1867,10 @@ def run(store, db):
         retry_keys = set()
         checked_at = datetime.now(timezone.utc)
         prewrite = {str(v['Message Key']):v for row in ledger.get('rows', []) if (v:=vals(ledger,row)).get('Message Key') not in reconciled and prewrite_retry_due(v, checked_at)}
+        light_retries = {str(v['Message Key']):v for row in ledger.get('rows', [])
+                         if (v := vals(ledger, row)).get('Message Key') not in reconciled
+                         and morning_light_retry(v, checked_at)}
+        holds.update(light_retries)
         if holds or prewrite or messages:
             with db() as connection:
                 connection.execute('CREATE TABLE IF NOT EXISTS portal_intake_review (message_key TEXT PRIMARY KEY, actor TEXT, started REAL, job_key TEXT)')
@@ -1839,7 +1982,10 @@ def run(store, db):
                         continue
                     # New body-only dispatch support must not release historical holds or send late replies.
                     phase='recognizing job and area'
-                    item = message_item(store, message, attachments, allow_body_dispatch=key not in holds and key not in prewrite)
+                    parse_options = {'allow_body_dispatch': key not in holds and key not in prewrite}
+                    if key in light_retries:
+                        parse_options['morning_light_retry_detail'] = light_retries[key]['Detail']
+                    item = message_item(store, message, attachments, **parse_options)
                     phase='saving job and source files'
                     # Do not send late acknowledgments for recovered holds.
                     recovered_replay = key in retry_keys or key in scope_recovery_keys
@@ -1851,6 +1997,8 @@ def run(store, db):
                         if recovered_replay:
                             connection.execute('UPDATE portal_intake_review SET job_key=? WHERE message_key=?',(jobkey,key))
                     detail='Job and original email saved; existing field status preserved.'
+                    if key in light_retries:
+                        detail = 'Recovered after intake review. ' + detail
                     if stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
                     if key not in scope_recovery_keys:
                         try:
