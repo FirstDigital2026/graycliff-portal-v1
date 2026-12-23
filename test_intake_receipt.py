@@ -57,4 +57,21 @@ class ReceiptTests(unittest.TestCase):
         with patch.object(receipt.graph,'_request') as send:
             self.assertIsNone(receipt.finish(self.store,self.db,'fake',self.job,'b'*64));send.assert_not_called()
 
+
+    def test_recovery_batch_requires_one_to_three_unique_exact_pairs(self):
+        import json
+        from datetime import datetime, timedelta, timezone
+        def payload(jobs):
+            return json.dumps({'expiresAt': (datetime.now(timezone.utc)+timedelta(minutes=5)).isoformat(),
+                               'sender':'dispatcher@graycliffent.com', 'jobs':jobs})
+        jobs=[{'jobKey': 'florence:'+str(100+i), 'messageKey':str(i)*64,
+               'to':['dispatcher@graycliffent.com','reviewer@firstdigitalsc.com'],'cc':[]}
+              for i in range(1,5)]
+        for n in (1,2,3):
+            with self.subTest(n=n):
+                self.assertEqual(receipt.recovery_selection(payload(jobs[:n]))[1],jobs[:n])
+        for bad in ([],jobs,[jobs[0],jobs[0]],[jobs[0],dict(jobs[1],messageKey=jobs[0]['messageKey'])]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                receipt.recovery_selection(payload(bad))
+
 if __name__=='__main__':unittest.main()
