@@ -664,12 +664,12 @@ def forwarded_morning_light_dispatch(message, attachments, documents):
         return None
     if str(payload.get('contentType') or '').lower() == 'html':
         raw = graph._plain_text(re.sub(r'</(?:div|li|tr)>|<(?:hr|blockquote)\b[^>]*>', '\n', raw, flags=re.I))
-    source = raw.replace('\r\n', '\n').replace('**', '')
+    source = raw.replace('\r\n', '\n').replace('\xa0', ' ').replace('**', '')
     headers = list(LIGHT_FORWARD_HEADER.finditer(source))
     if not headers:
         return None
     top = source[:headers[0].start()]
-    opening = re.split(r'\n[ \t]*\n|\n[ \t]*Get Outlook', top.strip(), maxsplit=1)[0]
+    opening = re.split(r'\n[ \t]*\n|\n[ \t]*Get Outlook', top.strip(), maxsplit=1)[0].strip()
     if not LIGHT_MORNING_HANDOFF.fullmatch(opening) or BODY_DISPATCH_STOP.search(top):
         return None
 
