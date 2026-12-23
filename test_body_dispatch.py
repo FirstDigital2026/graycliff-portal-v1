@@ -194,5 +194,24 @@ class MorningLightDispatchTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError,'includes a resolution'):
                 exercise(dict(old,**changed))
 
+
+    def test_outlook_html_nonbreaking_space_after_morning_handoff(self):
+        from html import escape
+        for subject, email, node, expected in (
+                (self.oliver, self.oliver_forward(), '2B04E', '53 Sample Rd'),
+                (self.rawhide, self.night_forward(self.rawhide,
+                    'Can we get someone there first thing in the morning.',
+                    'No light\n42 Example Ct, Nichols, SC',
+                    opening='They are asking to just get on it in the morning.'), '2B09E', '42 Example Ct')):
+            with self.subTest(subject=subject):
+                lines = email['body']['content'].splitlines()
+                html = '<div>'+escape(lines[0])+'&nbsp;</div>'+'\n'+''.join(
+                    '<div>'+escape(line)+'</div>' for line in lines[1:])
+                email['body'] = dict(contentType='html',content=html)
+                result = intake.forwarded_morning_light_dispatch(email, [], [('map.pdf',node+'_A')])
+                self.assertIsNotNone(result)
+                self.assertEqual((result['address'],result['market']),(expected,'Florence'))
+                self.assertTrue(result['_defer_on_call'])
+
 if __name__ == '__main__':
     unittest.main()
