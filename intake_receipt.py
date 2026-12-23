@@ -73,8 +73,8 @@ def recovery_selection(raw):
     if expires.utcoffset() != timedelta(0) or not now < expires <= now + timedelta(minutes=15):
         raise ValueError('Recovery selection is expired or outside its time window.')
     sender, jobs = config['sender'], config['jobs']
-    if not re.fullmatch(r'[a-z0-9_.+-]+@graycliffent\.com', sender) or not isinstance(jobs, list) or len(jobs) != 3:
-        raise ValueError('Recovery selection must name exactly three approved jobs.')
+    if not re.fullmatch(r'[a-z0-9_.+-]+@graycliffent\.com', sender) or not isinstance(jobs, list) or not 1 <= len(jobs) <= 3:
+        raise ValueError('Recovery selection must name one to three explicitly approved jobs.')
     for j in jobs:
         if not re.fullmatch(r'(florence|columbia):[1-9][0-9]{0,15}', j['jobKey']) or not re.fullmatch(r'[0-9a-f]{64}', j['messageKey']):
             raise ValueError('Recovery source identifiers are invalid.')
@@ -87,7 +87,7 @@ def recovery_selection(raw):
                 raise ValueError('Recovery recipient list is invalid.')
         if sender not in j['to'] or set(j['to']) & set(j['cc']):
             raise ValueError('Recovery recipient list is invalid.')
-    if len({j['jobKey'] for j in jobs}) != 3 or len({j['messageKey'] for j in jobs}) != 3:
+    if len({j['jobKey'] for j in jobs}) != len(jobs) or len({j['messageKey'] for j in jobs}) != len(jobs):
         raise ValueError('Recovery selection contains duplicate sources.')
     return sender, jobs, expires
 
