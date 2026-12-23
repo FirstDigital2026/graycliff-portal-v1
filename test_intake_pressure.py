@@ -401,19 +401,21 @@ class IntakePressureTests(unittest.TestCase):
         received = datetime.now(timezone.utc) - timedelta(hours=1)
         originals = [
             {'id':mid, 'subject':mid, 'receivedDateTime':(received+timedelta(minutes=idx)).isoformat()}
-            for idx,mid in enumerate(('assignment','reply','new-reply','partial'))
+            for idx,mid in enumerate(('assignment','reply','new-reply','partial','held-in-inbox'))
         ]
         by_id = {m['id']:m for m in originals}
+        by_id['held-in-inbox']['subject'] = 'Fw: [EXTERNAL] RE: No light Low light 2B04E'
         keys = {mid:hashlib.sha256(mid.encode()).hexdigest() for mid in by_id}
         attempts = []
-        cols = ['Message Key','State','Detail','Received At','Last Checked','Job Key']
+        cols = ['Message Key','State','Detail','Received At','Last Checked','Job Key','Subject']
         ledger = {'columns':[{'id':idx,'title':c} for idx,c in enumerate(cols,1)],'rows':[]}
         for mid,state,reason,job in (
             ('assignment','Import failed','Failed while reading documents. TypeError.',''),
             ('reply','Needs review',intake.BODY_DISPATCH_FORMAT_HOLD,''),
             ('partial','Import failed','Failed while reading documents. TypeError.','columbia:9'),
+            ('held-in-inbox','Needs review',intake.LIGHT_RESOLUTION_HOLD,''),
         ):
-            fields = (keys[mid],state,reason,by_id[mid]['receivedDateTime'],received.isoformat(),job)
+            fields = (keys[mid],state,reason,by_id[mid]['receivedDateTime'],received.isoformat(),job,by_id[mid]['subject'])
             ledger['rows'].append({'cells':[{'columnId':idx,'value':v} for idx,v in enumerate(fields,1)]})
         store = Mock()
         store.get_sheet.return_value = ledger
@@ -441,7 +443,7 @@ class IntakePressureTests(unittest.TestCase):
                 'access_token':{'return_value':'token'}, 'mailbox':{'return_value':'office@example.net'},
                 'ensure_mail_folder':{'side_effect':lambda token,name:name}, 'message_pages':{'side_effect':list_held},
                 'get_message_details':{'side_effect':lambda token,mid:by_id[mid]},
-                'list_recent_messages':{'return_value':[by_id['new-reply']]}, 'list_attachments':{'return_value':[]},
+                'list_recent_messages':{'return_value':[by_id['held-in-inbox'],by_id['new-reply']]}, 'list_attachments':{'return_value':[]},
                 'move_message':{},
             }.items():
                 stack.enter_context(patch.object(intake.graph, method, **opts))
@@ -449,7 +451,7 @@ class IntakePressureTests(unittest.TestCase):
             stack.enter_context(patch('billing_recaps.sync_sheet'))
             stack.enter_context(patch('financial_workflow.monitor'))
             self.assertTrue(intake.run(store, lambda:connection)['ok'])
-        self.assertEqual(attempts, [('assignment',True),('reply',True),('new-reply',False)])
+        self.assertEqual(attempts, [('assignment',True),('reply',True),('new-reply',False),('held-in-inbox',True)])
 
     def test_unconfirmed_graph_attachment_pages_are_retryable_provider_errors(self):
         for result in ({'value':None}, {'value':[None]}, {'value':[{}]}, {'value':[], '@odata.nextLink':5}):

@@ -1988,7 +1988,7 @@ def run(store, db):
                     item = message_item(store, message, attachments, **parse_options)
                     phase='saving job and source files'
                     # Do not send late acknowledgments for recovered holds.
-                    recovered_replay = key in retry_keys or key in scope_recovery_keys
+                    recovered_replay = key in retry_keys or key in scope_recovery_keys or key in light_retries
                     jobkey = save_intake_delivery(store, db, token, message, item, attachments, key, stats, recovered_replay)
                     phase='confirming import'
                     stats['_saved_job_key'] = jobkey
