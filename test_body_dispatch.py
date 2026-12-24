@@ -213,5 +213,57 @@ class MorningLightDispatchTests(unittest.TestCase):
                 self.assertEqual((result['address'],result['market']),(expected,'Florence'))
                 self.assertTrue(result['_defer_on_call'])
 
+
+class DownedCableDispatchTests(unittest.TestCase):
+    subject = 'Fw: [EXTERNAL] Down cable on Sample Rd Marion'
+    request = ('Please send an aerial crew and splicer to 125 SAMPLE RD MARION SC – 29571.\n'
+               'Please verify light at the houses OTE before leaving.')
+
+    def email(self, request=None, opening='Forwarded for dispatch', inner=None):
+        return message(
+            f'{opening}\nFrom: Dispatch <dispatch@spectrum.com>\nSent: Thursday 08:34\n'
+            'To: Area Supervisor <supervisor@graycliffent.com>\n'
+            f'Subject: {inner or self.subject}\n\nSupervisor,\n{request or self.request}\n'
+            'From: Original Reporter <reporter@example.test>\nSubject: Down cable\n'
+            'Cut cable reported on Sample Rd. Earlier work at 77 Old Rd, Marion, SC was restored.',
+            subject=self.subject,
+        )
+
+    def test_fresh_outage_dispatch_routes_to_florence(self):
+        email = self.email()
+        with patch.object(intake, 'thread_match', return_value=None):
+            item = intake.message_item(Mock(), email, [])
+        self.assertEqual((item['address'].title(), item['city'], item['market'], item['type']),
+                         ('125 Sample Rd', 'Marion', 'Florence', 'Outage'))
+        self.assertNotIn('77 Old Rd', item['_incident_check_body'])
+        self.assertNotIn('_defer_on_call', item)
+
+    def test_html_dispatch_and_map_evidence(self):
+        from html import escape
+        email = self.email()
+        email['body'] = dict(contentType='html', content=''.join(
+            '<div>'+escape(line)+'</div>' for line in email['body']['content'].splitlines()))
+        map_text = '125 SAMPLE RD\nJob Address: 125 Sample Rd, Marion SC\nCRQ 123456789'
+        item = intake.parse(email, [], documents=[('area print.pdf', map_text)])
+        self.assertEqual((item['address'], item['city'], item['type'], item['crq_id']),
+                         ('125 Sample Rd', 'Marion', 'Outage', 'CRQ123456789'))
+        item = intake.parse(email, [], documents=[('area print.pdf', map_text.replace('Marion', 'Mation'))])
+        self.assertEqual((item['address'].title(), item['city']), ('125 Sample Rd', 'Marion'))
+
+    def test_no_dispatch_from_replies_or_forwards_without_one_current_site(self):
+        for email in (
+            self.email('See prior message.'),
+            self.email(opening='Stand down.'),
+            self.email(self.request + ' Also dispatch a crew to 78 Other Rd Marion SC.'),
+            self.email(inner='FW: Old unrelated cable issue'),
+            dict(self.email(), subject='Re: '+self.subject),
+            dict(self.email(), **{'from': {'emailAddress': {'address': 'unknown@example.test'}}}),
+        ):
+            with self.subTest(email=email), self.assertRaisesRegex(ValueError, 'no reliable PID'):
+                intake.parse(email, [])
+        with self.assertRaisesRegex(ValueError, 'no reliable PID'):
+            intake.parse(self.email(), [], allow_body_dispatch=False)
+
+
 if __name__ == '__main__':
     unittest.main()

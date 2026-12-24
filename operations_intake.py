@@ -517,6 +517,29 @@ NODE_ADDRESS = re.compile(
 )
 
 
+DOWNED_CABLE_SUBJECT = re.compile(
+    r'^(?:(?:down(?:ed)?|cut|damaged)\s+(?:(?:fiber|aerial)\s+)?cable|'
+    r'(?:(?:fiber|aerial)\s+)?cable\s+(?:(?:is|was)\s+)?(?:down(?:ed)?|cut)|'
+    r'fiber\s+cut)(?=$|[\s:–—-])', re.I,
+)
+DOWNED_CABLE_DESTINATION = re.compile(
+    r'\b(?:please\s+)?(?:send|dispatch|roll)\s+(?:an?\s+|the\s+|your\s+)?'
+    r'(?:aerial(?:\s+(?:construction|fiber))?\s+crew(?:\s+and\s+(?:an?\s+)?(?:fiber\s+)?splicer)?'
+    r'|(?:fiber\s+)?splicer)\s+to\s+(?P<address>'+formats.STREET+r')'
+    r'[ \t]*,?[ \t]+(?P<city>[A-Za-z][A-Za-z .\x27-]{0,34}?)[ \t]*,?[ \t]+SC'
+    r'(?:[ \t]*(?:[–—-][ \t]*)?\d{5}(?:-\d{4})?)?(?=[ \t]*(?:[.!?;,\r\n]|$))', re.I,
+)
+
+
+def cable_dispatch_site(request):
+    """Require one current crew instruction and one street address."""
+    matches = list(DOWNED_CABLE_DESTINATION.finditer(request))
+    addresses = {normalized_address(m[0]) for m in re.finditer(formats.STREET, request, re.I)}
+    if len(matches) != 1 or addresses != {normalized_address(matches[0]['address'])}:
+        return None
+    return matches[0]['address'], matches[0]['city'].title()
+
+
 def node_outage_site(request, node):
     """Recognize a direct investigation request and its explicitly labeled location."""
     command = (r'\b(?:send|dispatch|roll)\s+(?:a\s+|the\s+)?(?:fiber\s+)?splicer'
@@ -528,8 +551,8 @@ def node_outage_site(request, node):
     return next(iter(locations.values())) if len(locations) == 1 else None
 
 
-def body_dispatch(message):
-    """Recognize one explicit current Spectrum terminal-repair handoff.
+def body_dispatch(message, attachments=(), documents=()):
+    """Recognize one explicit current Spectrum repair or outage handoff.
 
     A generic forward is not itself a dispatch. Never search older quoted
     requests for a match, borrow a location from a signature, or guess an area.
@@ -538,7 +561,8 @@ def body_dispatch(message):
     forward = bool(re.match(r'^(?:\[EXTERNAL\]\s*)?(?:FW|FWD):', subject, re.I))
     clean_subject = re.sub(r'^(?:(?:FW|FWD):\s*|\[EXTERNAL\]\s*)+', '', subject, flags=re.I).strip()
     node_outage = NODE_DOWN_SUBJECT.fullmatch(clean_subject)
-    if not node_outage and not re.fullmatch(r'refer to construction|(?:fiber )?repair request|dispatch request|splicer request',
+    downed_cable = forward and bool(DOWNED_CABLE_SUBJECT.match(clean_subject))
+    if not (node_outage or downed_cable) and not re.fullmatch(r'refer to construction|(?:fiber )?repair request|dispatch request|splicer request',
                                             clean_subject, re.I):
         return None
     address_of = lambda field: str(((message.get(field) or {}).get('emailAddress') or {}).get('address') or '').lower().strip()
@@ -576,6 +600,8 @@ def body_dispatch(message):
             forwarded_node = NODE_DOWN_SUBJECT.fullmatch(forwarded_subject)
             if not forwarded_node or forwarded_node[1].upper() != node_outage[1].upper():
                 return None
+        if downed_cable and subject_key(header['subject']) != subject_key(subject):
+            return None
         request = segments[1][header.end():]
     else:
         if not re.fullmatch(r'[^@\s]+@(?:spectrum|charter)\.com', origin):
@@ -588,7 +614,25 @@ def body_dispatch(message):
     if BODY_DISPATCH_STOP.search(request):
         return None
     normalized_request = re.sub(r'\s+', ' ', request).strip()
-    if node_outage:
+    printed = {}
+    if downed_cable:
+        site = cable_dispatch_site(request)
+        if not site or formats.resolved_incident(segments[0] + '\n' + request):
+            return None
+        address, city = site
+        node = ''
+        printed = evidence.printed_identifiers(documents, address, {}, attachments)
+        # Only use labeled map locations that resolve to a supported dispatch city.
+        # A malformed OCR city or trailing city text cannot replace the dispatch address.
+        map_city = printed.get('city', city)
+        map_address = printed.get('address', address)
+        if (re.fullmatch(formats.STREET, map_address, re.I)
+                and (formats.EXTRA_CITIES.get(map_city.lower()) or graph._market_for(map_city, ''))):
+            address, city = map_address, map_city
+        else:
+            printed.pop('address', None)
+            printed.pop('city', None)
+    elif node_outage:
         site = node_outage_site(normalized_request, node_outage[1])
         if not site:
             return None
@@ -612,10 +656,13 @@ def body_dispatch(message):
         raise ValueError(f'Body dispatch identified at {address}, {city}, SC, but the portal area is not mapped. Office review required.')
     # A terminal repair is not necessarily an outage. Preserve the normal
     # on-call path only when the current instruction expressly describes one.
-    kind = 'Outage' if node_outage else category_for_subject(normalized_request)
-    return {'pid':'', 'wo':'', 'address':address, 'city':city, 'market':market,
+    kind = 'Outage' if node_outage or downed_cable else category_for_subject(normalized_request)
+    item = {'pid':printed.get('pid',''), 'wo':printed.get('wo',''), 'address':address, 'city':city, 'market':market,
             'ntp_due':'', 'type':'Outage' if kind == 'Outage' else 'Standard',
             'subject':subject, 'body':source, 'incident_id':'', '_body_dispatch':True}
+    if downed_cable:
+        item.update(crq_id=printed.get('crq_id',''), printed_identifiers=printed, _incident_check_body=request)
+    return item
 
 
 LIGHT_FORWARD_SUBJECT = re.compile(
@@ -1018,9 +1065,10 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
         category = 'Outage'
     crq = category == 'CRQ'
     outage = category == 'Outage'
-    if allow_body_dispatch and not (ntp or pid or crq or formats.PUSH.search(subject)):
-        dispatch = body_dispatch(message)
-        if dispatch:
+    untyped_crq = crq and not (email_crq or approval.get('type')) and printed.get('crq_id')
+    if allow_body_dispatch and not (ntp or pid or formats.PUSH.search(subject)) and (not crq or untyped_crq):
+        dispatch = body_dispatch(message, attachments, documents)
+        if dispatch and (not crq or dispatch.get('crq_id')):
             return dispatch
     if not ntp and not pid and not printed.get('pid') and not crq and not outage and not formats.PUSH.search(subject):
         if allow_verified_regular and (regular := verified_regular_assignment(message, attachments, documents)):
