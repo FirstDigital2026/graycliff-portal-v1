@@ -130,4 +130,86 @@ class IntakeFormatTests(unittest.TestCase):
         self.assertTrue(intake.signature_graphic('unitek-graphic-esign26_00000000-0000-0000-0000-000000000000.jpeg','image/jpeg',b'branded signature'))
         self.assertFalse(intake.signature_graphic('image001.png','image/png',b'field photo'))
 
+
+    def test_immediate_forwarded_no_light_dispatch_with_future_photos(self):
+        m = {'subject':'Fw: [EXTERNAL] Re: No Light/Low Light  2B98E',
+             'from':{'emailAddress':{'address':'dispatch@graycliffent.com'}},
+             'body':{'content':'Get Outlook for iOS\n\nFrom: Coordinator <coordinator@spectrum.com>\n'
+                'Sent: Saturday, December 26, 2026 6:15 PM\n'
+                'Subject: [EXTERNAL] Re: No Light/Low Light 2B98E\n\n'
+                'As discussed please roll splicer to 901 Fictional Rd Lake View 29563\n\n'
+                'Send pictures once completed\n\nPID for billing - 7999999\n\n'
+                'From: Supervisor <supervisor@spectrum.com>\n'
+                'Subject: RE: No Light/Low Light 2B98E\n\nPlease engage a splicer.\n\n'
+                'From: Field <field@spectrum.com>\nSubject: No Light/Low Light 2B98E\n\n'
+                '2B98E\nAdress: 901 FICTIONAL RD, LAKE VIEW, SC 29563-0000\n\n'
+                'From: Technician <tech@spectrum.com>\nSubject: MST bad\n\n'
+                '901 Fictional Rd\nLake View\nDamaged MST. Both ports bad.\n2B98E\n'}}
+        with patch.object(graph,'_candidate_document_texts',return_value=[]):
+            item = intake.message_item(EmptyStore(),m,[])
+            retry = intake.message_item(EmptyStore(),m,[], allow_body_dispatch=False,
+                                        morning_light_retry_detail=intake.LIGHT_RESOLUTION_HOLD)
+        for result in (item,retry):
+            self.assertEqual((result['address'],result['city'],result['market'],result['pid'],result['type']),
+                             ('901 Fictional Rd','Lake View','Florence','7999999','Outage'))
+            self.assertTrue(result['_verified_pid_light_dispatch'])
+            self.assertFalse(formats.resolved_incident(result['_incident_check_body'], ignore_future_conditions=True))
+            self.assertFalse(result.get('_defer_on_call'))
+        with patch.object(intake,'ensure_columns',side_effect=RuntimeError('Reached safe write boundary')):
+            with self.assertRaisesRegex(RuntimeError,'safe write boundary'):
+                intake.save_job_row(EmptyStore(),m,retry,'key',{},None)
+            ordinary=dict(retry); ordinary.pop('_verified_pid_light_dispatch')
+            with self.assertRaisesRegex(ValueError,'resolution'):
+                intake.save_job_row(EmptyStore(),m,ordinary,'other',{},None)
+        from datetime import datetime,timezone,timedelta
+        now=datetime(2026,12,26,23,49,tzinfo=timezone.utc)
+        fields={'State':'Needs review','Job Key':'','Subject':m['subject'],
+                'Received At':(now-timedelta(minutes=31)).isoformat(),
+                'Last Checked':(now-timedelta(minutes=30)).isoformat(),
+                'Detail':intake.LIGHT_RESOLUTION_HOLD+' Office alert: Accepted.'}
+        self.assertTrue(intake.morning_light_retry(fields,now))
+        self.assertTrue(intake.recognition_retry_due(fields,now))
+        self.assertFalse(intake.recognition_retry_due(fields,now-timedelta(minutes=1)))
+        self.assertFalse(intake.morning_light_retry(dict(fields,**{'Job Key':'florence:99'}),now))
+        self.assertFalse(intake.morning_light_retry(fields,now+timedelta(hours=25)))
+        with patch.object(intake,'save_message',return_value='florence:99') as save:
+            self.assertEqual(intake.save_intake_delivery(EmptyStore(), 'db', 'token', m, retry, [], 'key', {}, True),'florence:99')
+            self.assertEqual(save.call_args.kwargs,{'db':'db','retry_db':'db'})
+            intake.save_intake_delivery(EmptyStore(), 'db', 'token', m, {}, [], 'other', {}, True)
+            self.assertEqual(save.call_args.kwargs,{'retry_db':'db'})
+
+    def test_prospective_closure_keeps_actual_resolution_and_cancellation(self):
+        for phrase in ('Send pictures once completed','Send photos when the job is completed',
+                       'Notify after the work has been completed','Keep us informed until service is restored'):
+            self.assertFalse(formats.resolved_incident(phrase, ignore_future_conditions=True), phrase)
+            self.assertTrue(formats.resolved_incident(phrase), phrase)
+            self.assertTrue(formats.resolved_incident(phrase+'\nService restored.', ignore_future_conditions=True), phrase)
+        self.assertTrue(formats.resolved_incident('Job completed at 6 PM.'))
+        self.assertTrue(formats.resolved_incident('Issue resolved.'))
+
+    def test_verified_pid_light_dispatch_does_not_trust_plain_reply_or_old_pid(self):
+        subject = 'Fw: Re: No Light/Low Light 2B98E'
+        current = ('From: Coordinator <coordinator@spectrum.com>\nSubject: RE: No Light/Low Light 2B98E\n'
+                   'Please roll splicer to 901 Fictional Rd Lake View SC 29563\n'
+                   'Send pictures once completed\nPID for billing - 7999999\n')
+        m = {'subject':subject,'from':{'emailAddress':{'address':'dispatch@graycliffent.com'}},
+             'body':{'content':current}}
+        self.assertTrue(intake.forwarded_pid_light_dispatch(m,[],[]))
+        for text in ('\nService restored.','\nPlease cancel the dispatch.'):
+            m['body']['content']=current+text
+            with self.assertRaisesRegex(ValueError,'resolution'):
+                intake.forwarded_pid_light_dispatch(m,[],[])
+        m['subject']='Re: No Light/Low Light 2B98E'
+        m['body']['content']=current
+        self.assertIsNone(intake.forwarded_pid_light_dispatch(m,[],[]))
+        m['subject']=subject
+        m['body']['content']=('From: Coordinator <coordinator@spectrum.com>\nSubject: RE: No Light/Low Light 2B98E\n'
+                             'Thanks for the update.\n'+current)
+        self.assertIsNone(intake.forwarded_pid_light_dispatch(m,[],[]))
+        m['body']['content']=current.replace('PID for billing - 7999999','')+current
+        self.assertIsNone(intake.forwarded_pid_light_dispatch(m,[],[]))
+        m['body']['content']=current
+        m['from']['emailAddress']['address']='outside@example.invalid'
+        self.assertIsNone(intake.forwarded_pid_light_dispatch(m,[],[]))
+
 if __name__=='__main__':unittest.main()

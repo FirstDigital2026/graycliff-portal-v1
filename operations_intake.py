@@ -866,6 +866,97 @@ def light_forward_subject(subject):
     return LIGHT_FORWARD_SUBJECT.fullmatch(clean)
 
 
+def forwarded_pid_light_dispatch(message, attachments, documents):
+    """Recognize the newest unambiguous, immediate Spectrum splicer dispatch.
+
+    A forwarded subject can contain Re: without being an ordinary reply. For
+    this format require a trusted Graycliff forward, the first quoted Spectrum
+    dispatch for the same node, an explicit destination and billing PID, and
+    corroboration of the full SC site. No PID/location may come from an old
+    unrelated reply or a signature.
+    """
+    subject = str(message.get('subject') or '')
+    match = light_forward_subject(subject)
+    if not match or not re.match(r'^(?:FW|FWD):', subject.strip(), re.I):
+        return None
+    origin = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').casefold()
+    sender = str(((message.get('sender') or {}).get('emailAddress') or {}).get('address') or '').casefold()
+    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', origin) or (sender and sender != origin):
+        return None
+    payload = message.get('body') or {}
+    raw = str(payload.get('content') or '')
+    if len(raw) > 200_000:
+        return None
+    if str(payload.get('contentType') or '').casefold() == 'html':
+        # Preserve literal angle-bracket mailbox addresses in connector-normalized
+        # plain/Markdown bodies as well as ordinary Graph HTML.
+        raw = re.sub(r'<([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})>',r' \1 ',raw,flags=re.I)
+        raw = graph._plain_text(re.sub(r'</(?:div|li|tr)>|<(?:hr|blockquote)\b[^>]*>', '\n', raw, flags=re.I))
+    source = raw.replace('\r\n', '\n').replace('\xa0', ' ').replace('**', '')
+    headers = list(LIGHT_FORWARD_HEADER.finditer(source))
+    spectrum = re.compile(r'\b[A-Z0-9._%+-]+@(?:spectrum|charter)\.com\b', re.I)
+    if not headers or not spectrum.search(headers[0][1]):
+        return None
+    node = (match['site_node'] or match['node']).upper()
+    top = source[:headers[0].start()]
+    first = source[headers[0].end():headers[1].start() if len(headers)>1 else len(source)]
+    title = LIGHT_FORWARD_SUBJECT_LINE.search(first)
+    parts = light_forward_subject(' '.join(value for value in title.groups() if value)) if title else None
+    if not parts or (parts['site_node'] or parts['node']).upper() != node:
+        return None
+    request = first[title.end():]
+    # A future request for closeout pictures isn't a completion report. Retain
+    # the actual completion/cancellation hold for the source thread.
+    dispatch = re.compile(
+        r'\bplease[ \t]+(?:send|dispatch|roll)[ \t]+(?:a[ \t]+|the[ \t]+|your[ \t]+)?(?:fiber[ \t]+)?splicer[ \t]+to[ \t]+'
+        r'(?P<address>'+formats.STREET+r')[ \t]*,?[ \t]+'
+        r'(?P<city>[A-Za-z][A-Za-z .\x27-]{1,34}?)[ \t]*,?[ \t]*(?P<state>SC[ \t]+)?'
+        r'(?P<zip>\d{5})(?:-\d{4})?[ \t]*[.!]?[ \t]*(?=\n|$)', re.I)
+    hits = list(dispatch.finditer(request))
+    pids = set(re.findall(r'(?im)^[ \t]*PID(?:[ \t]+for[ \t]+billing)?[ \t]*[:#-][ \t]*(\d{6,12})[ \t]*[.!]?[ \t]*$', request))
+    if len(hits) != 1 or len(pids) != 1:
+        return None
+    hit = hits[0]
+    address, city = hit['address'].strip(), hit['city'].strip().title()
+    street, town = normalized_address(address), city.casefold()
+    pid = next(iter(pids))
+    if match['site'] and (normalized_address(match['site']),match['city'].casefold()) != (street,town):
+        raise ValueError('Forwarded light dispatch has conflicting service locations. Office review required.')
+    full_site = re.compile(r'(?im)^[ \t]*(?:Address|Adress)[ \t]*:[ \t]*(?P<site>'+formats.STREET+r')'
+                           r'[ \t]*,?[ \t]+(?P<city>[A-Za-z][A-Za-z .\x27-]{1,34}?)[ \t]*,?[ \t]+SC[ \t]+'
+                           r'(?P<zip>\d{5})(?:-\d{4})?[ \t]*[.!]?[ \t]*$')
+    related = []
+    field_sites = set()
+    for i, header in enumerate(headers[1:],1):
+        if not spectrum.search(header[1]):
+            continue
+        block = source[header.end():headers[i+1].start() if i+1<len(headers) else len(source)]
+        if node not in {m.group().upper() for m in formats.NODE.finditer(block)}:
+            continue
+        block_sites = {(normalized_address(m['site']),m['city'].strip().casefold(),m['zip']) for m in full_site.finditer(block)}
+        field_sites.update(block_sites)
+        if (street,town,hit['zip']) in block_sites:
+            related.append(block)
+    if field_sites and field_sites != {(street,town,hit['zip'])}:
+        raise ValueError('Forwarded light dispatch has conflicting service locations. Office review required.')
+    if not hit['state'] and not related:
+        return None
+    if BODY_DISPATCH_STOP.search(top+'\n'+request+'\n'+'\n'.join(related)) or formats.resolved_incident(source, ignore_future_conditions=True):
+        raise ValueError(LIGHT_RESOLUTION_HOLD)
+    printed = evidence.printed_identifiers(documents, address, {'pid':pid}, attachments)
+    if ((printed.get('address') and normalized_address(printed['address']) != street)
+            or (printed.get('city') and printed['city'].casefold() != town)):
+        raise ValueError('Forwarded light dispatch conflicts with the attached job location. Office review required.')
+    market = formats.EXTRA_CITIES.get(town) or graph._market_for(city, '')
+    if not market:
+        return None
+    return {'pid':printed.get('pid',pid), 'wo':printed.get('wo',''), 'address':printed.get('address',address),
+            'city':city,'market':market,'ntp_due':'','type':'CRQ' if printed.get('crq_id') else 'Outage',
+            'subject':subject,'body':source,'crq_id':printed.get('crq_id',''),'incident_id':'',
+            'printed_identifiers':printed,'_body_dispatch':True,'_incident_check_body':source,
+            '_verified_pid_light_dispatch':True}
+
+
 def forwarded_morning_light_dispatch(message, attachments, documents):
     """Use a current Graycliff handoff and the Spectrum thread for the same mapped node."""
     subject = str(message.get('subject') or '')
@@ -1038,6 +1129,8 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
     }, attachments)
     if not (ntp or pid or email_crq or formats.PUSH.search(subject)) and (allow_body_dispatch or morning_light_retry_detail):
         if allow_body_dispatch and (dispatch := forwarded_port_dispatch(message, attachments, documents)):
+            return dispatch
+        if (allow_body_dispatch or morning_light_retry_detail == LIGHT_RESOLUTION_HOLD) and (dispatch := forwarded_pid_light_dispatch(message, attachments, documents)):
             return dispatch
         if dispatch := forwarded_morning_light_dispatch(message, attachments, documents):
             return dispatch
@@ -1571,7 +1664,8 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         market = item['market']
         if market not in AREA or not item['address']:
             raise ValueError('Area or job location is missing. Office review required before releasing to techs.')
-        if item['type']=='Outage' and formats.resolved_incident(item.get('_incident_check_body', item['body'])):
+        if item['type']=='Outage' and formats.resolved_incident(item.get('_incident_check_body', item['body']),
+                ignore_future_conditions=bool(item.get('_verified_pid_light_dispatch'))):
             raise ValueError(LIGHT_RESOLUTION_HOLD)
         sid = AREA[market]
         row,old = None,{}
@@ -2148,8 +2242,12 @@ def spectrum_scope_recovery_keys(ledger):
 
 
 def save_intake_delivery(store, db, token, message, item, attachments, key, stats, recovered_replay):
-    # A source recovered after office review must never send a late receipt.
+    # Retain the no-late-receipt rule except for a newly proven current urgent
+    # dispatch that was held solely for prospective completion language. The
+    # source retry is already bounded, deduplicated, and has no prior job key.
     if recovered_replay:
+        if item.get('_verified_pid_light_dispatch'):
+            return save_message(store, token, message, item, attachments, key, stats, db=db, retry_db=db)
         return save_message(store, token, message, item, attachments, key, stats, retry_db=db)
     return save_message(store, token, message, item, attachments, key, stats, db=db)
 
