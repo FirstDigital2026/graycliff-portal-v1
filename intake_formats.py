@@ -130,9 +130,14 @@ def trusted_no_light(message, body):
     if sender.endswith('@graycliffent.com'):return True
     return sender.endswith('@firstdigitalsc.com') and bool(re.search(r'(?im)^\s*From:\s*[^\r\n]*@graycliffent\.com\b',body))
 
-def resolved_incident(body):
-    # A completed construction survey is not a restored outage.
+def resolved_incident(body, *, ignore_future_conditions=False):
+    # A completed survey is not a restored outage. Neither is a prospective
+    # completion condition ("send pictures once completed"). Remove only the
+    # conditional marker, not any affirmative closure elsewhere in the thread.
     text=re.sub(r'\b(?:construction\s+)?survey\s+completed\s*[:?]?\s*(?:yes|no)?','',body,flags=re.I)
+    if ignore_future_conditions:
+        text=re.sub(r'\b(?:once|when|after|until)\s+(?:(?:the\s+)?(?:job|work|repair|service|outage|it|this)\s+(?:is|has been)\s+)?(?:completed|resolved|restored)\b',
+                    '',text,flags=re.I)
     return bool(re.search(r'\b(?:resolved|restored|completed)\b',text,re.I))
 
 def enrich_push_parent(token,message,attachments):
