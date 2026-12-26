@@ -176,7 +176,7 @@ class IntakeFormatTests(unittest.TestCase):
             self.assertEqual(intake.save_intake_delivery(EmptyStore(), 'db', 'token', m, retry, [], 'key', {}, True),'florence:99')
             self.assertEqual(save.call_args.kwargs,{'db':'db','retry_db':'db'})
             intake.save_intake_delivery(EmptyStore(), 'db', 'token', m, {}, [], 'other', {}, True)
-            self.assertEqual(save.call_args.kwargs,{'db':None,'retry_db':'db'})
+            self.assertEqual(save.call_args.kwargs,{'retry_db':'db'})
 
     def test_prospective_closure_keeps_actual_resolution_and_cancellation(self):
         for phrase in ('Send pictures once completed','Send photos when the job is completed',
