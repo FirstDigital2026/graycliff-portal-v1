@@ -2246,8 +2246,9 @@ def save_intake_delivery(store, db, token, message, item, attachments, key, stat
     # dispatch that was held solely for prospective completion language. The
     # source retry is already bounded, deduplicated, and has no prior job key.
     if recovered_replay:
-        return save_message(store, token, message, item, attachments, key, stats,
-                            db=db if item.get('_verified_pid_light_dispatch') else None, retry_db=db)
+        if item.get('_verified_pid_light_dispatch'):
+            return save_message(store, token, message, item, attachments, key, stats, db=db, retry_db=db)
+        return save_message(store, token, message, item, attachments, key, stats, retry_db=db)
     return save_message(store, token, message, item, attachments, key, stats, db=db)
 
 
