@@ -770,6 +770,134 @@ def verified_regular_assignment(message, attachments, documents):
             'crq_id':printed.get('crq_id',''), 'incident_id':'', 'printed_identifiers':printed,
             '_format_fallback':True, '_verified_work_order':bool(order_ids)}
 
+def forwarded_cold_install(message, attachments, documents):
+    """Recognize the current cold-install port activation assignment, not quoted FYI."""
+    subject = str(message.get('subject') or '').strip()
+    clean = lambda title: LIGHT_FORWARD_PREFIX.sub('', title.strip()).casefold()
+    if not re.match(r'^(?:FW|FWD):', subject, re.I) or clean(subject) != 'cold install':
+        return None
+    address_of = lambda field: str(((message.get(field) or {}).get('emailAddress') or {}).get('address') or '').strip().casefold()
+    origin, sender = address_of('from'), address_of('sender')
+    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', origin) or (sender and sender != origin):
+        return None
+    payload = message.get('body') or {}
+    raw = str(payload.get('content') or '')
+    if len(raw) > 200_000:
+        return None
+    if str(payload.get('contentType') or '').casefold() == 'html':
+        raw = re.sub(r'<([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})>', r' \1 ', raw, flags=re.I)
+        raw = graph._plain_text(re.sub(r'</(?:div|li|tr)>|<(?:hr|blockquote)\b[^>]*>', '\n', raw, flags=re.I))
+    source = raw.replace('\r\n', '\n').replace('\r', '\n').replace('\xa0', ' ').replace('**', '')
+    headers = list(LIGHT_FORWARD_HEADER.finditer(source))
+    spectrum = re.compile(r'\b[A-Z0-9._%+-]+@(?:spectrum|charter)\.com\b', re.I)
+    if len(headers) < 2 or not spectrum.search(headers[0][1]) or not spectrum.search(headers[1][1]):
+        return None
+    outer = source[:headers[0].start()]
+    if BODY_DISPATCH_STOP.search(outer) or re.search(r'(?im)^[ \t]*(?:FYI|for your information)[ .!]*$', outer):
+        return None
+    first = source[headers[0].end():headers[1].start()]
+    second = source[headers[1].end():headers[2].start() if len(headers)>2 else len(source)]
+    titles = [LIGHT_FORWARD_SUBJECT_LINE.search(block) for block in (first, second)]
+    if not all(title and clean(title[1]) == 'cold install' for title in titles):
+        return None
+    recipient = re.search(r'(?im)^[ \t]*To:[ \t]*(.*?)(?=^[ \t]*(?:Cc|Subject):)', first, re.S|re.M)
+    if not recipient or not re.search(r'(?i)(?<![a-z0-9._%+-])'+re.escape(origin)+r'\b', recipient[1]):
+        return None
+    pid_request, field_request = (block[title.end():] for block,title in zip((first,second),titles))
+    if BODY_DISPATCH_STOP.search(pid_request+'\n'+field_request) or formats.resolved_incident(pid_request+'\n'+field_request):
+        return None
+    if not re.search(r'\bplease\s+send\s+someone\s+out\s+to\s+the\s+location\s+below\b', pid_request, re.I):
+        return None
+    counts = re.findall(r'\bOTE\s+should\s+have\s+(\d{1,2})\s+active\s+but\s+only\s+has\s+(\d{1,2})\b', pid_request, re.I)
+    activations = re.findall(r'\b(?:please\s+get|please\s+send)\s+(?:a\s+)?(?:fiber\s+)?splicer\s+out\s+to\s+activate\s+(?:the\s+other\s+)?(\d{1,2})\s+ports?\b', field_request, re.I)
+    pids = set(re.findall(r'(?im)^[ \t]*PID[ \t]*[:#-][ \t]*(\d{7,12})[ \t]*[.!]?[ \t]*$', pid_request))
+    nodes = {m[1].upper() for m in PORT_NODE.finditer(field_request)}
+    if len(counts)!=1 or len(activations)!=1 or len(pids)!=1 or len(nodes)!=1:
+        return None
+    wanted, active = map(int, counts[0])
+    if active >= wanted or int(activations[0]) != wanted-active:
+        return None
+    pid, node = next(iter(pids)), next(iter(nodes))
+    pdfs = [f for f in attachments if not f.get('isInline') and
+            (str(f.get('name') or '').lower().endswith('.pdf') or
+             str(f.get('contentType') or '').lower() == 'application/pdf')]
+    if len(pdfs)!=1 or getattr(documents, 'unavailable', 0):
+        return None
+    file = pdfs[0]
+    name = str(file.get('name') or '')
+    site = PORT_SITE.fullmatch(name[:-4]) if name.lower().endswith('.pdf') else None
+    decoded = graph.attachment_bytes(file)
+    if not site or not decoded or not decoded[2].startswith(b'%PDF-') or len(decoded[2])>8*1024*1024:
+        return None
+    selected = [content for filename,content in documents if filename==name]
+    if len(selected)!=1:
+        return None
+    content = selected[0]
+    # Technical rows corroborate the exact node, independently of filename.
+    row_specs = (
+        r'^\s*FE\d+[ \t]+(\d[A-Z]\d{1,3}E)_SE_\d+[ \t]+\S+[ \t]+FTTX_[A-Z0-9_]+\b',
+        r'^\s*FT\d+[ \t]+(\d[A-Z]\d{1,3}E)_FT_\d+[ \t]+\S+[ \t]+FTTX_[A-Z0-9_]+\b',
+        r'^\s*(?:FA|A)\d+[ \t]+(\d[A-Z]\d{1,3}E)[ \t]+(?:\S+[ \t]+)?FTTX_[A-Z0-9_]+\b',
+    )
+    technical_nodes = [{m.upper() for m in re.findall(pattern,content,re.I|re.M)} for pattern in row_specs]
+    if any(found!={node} for found in technical_nodes):
+        return None
+    identity = port_site_identity(site)
+    address, city = site['address'].strip(), site['city'].strip().title()
+    # Corroborate filename against individual map labels, not a fictional
+    # printed pairing of the house number and street.
+    house, street = address.split(None,1)
+    street_key = normalized_address(street)
+    lines = content.splitlines()
+    if not any(line.strip()==house for line in lines):
+        return None
+    if not any(normalized_address(line.strip())==street_key for line in lines):
+        return None
+    typed = list(PORT_SITE.finditer(pid_request+'\n'+field_request))
+    if any(port_site_identity(m)!=identity for m in typed):
+        return None
+    for match in evidence.MAP_ADDRESS.finditer(content):
+        if (normalized_address(match[1])!=normalized_address(address) or
+                (match[2] and match[2].strip().casefold()!=city.casefold())):
+            return None
+    for match in PORT_SITE.finditer(content):
+        if port_site_identity(match)!=identity:
+            return None
+    for i, header in enumerate(headers[2:],2):
+        older = source[header.end():headers[i+1].start() if i+1<len(headers) else len(source)]
+        if (node in {m.group().upper() for m in formats.NODE.finditer(older)}
+                and (BODY_DISPATCH_STOP.search(older) or formats.resolved_incident(older))):
+            return None
+    printed = {}
+    for kind,pattern in evidence.PRINT_FIELDS.items():
+        found = set(pattern.findall(content))
+        if len(found)>1 or (kind=='pid' and found and found!={pid}):
+            raise ValueError('Cold install dispatch conflicts with the attached job evidence. Office review required.')
+        if found:
+            printed[kind] = ('CRQ' if kind=='crq_id' else '')+next(iter(found))
+    paperwork = evidence.printed_identifiers(documents,address,{'pid':pid},attachments)
+    if (paperwork.get('pid') and paperwork['pid']!=pid
+            or paperwork.get('address') and normalized_address(paperwork['address'])!=normalized_address(address)
+            or paperwork.get('city') and paperwork['city'].casefold()!=city.casefold()
+            or any(kind in printed and printed[kind]!=value for kind,value in paperwork.items())):
+        raise ValueError('Cold install dispatch conflicts with the attached job evidence. Office review required.')
+    printed.update(paperwork)
+    market = formats.EXTRA_CITIES.get(city.casefold()) or graph._market_for(city,'')
+    if not market:
+        return None
+    # A current explicit dispatch classification is distinct from the cold-install
+    # request itself. In particular, don't infer an outage from a port count.
+    current_instructions = outer+'\n'+pid_request+'\n'+field_request
+    explicit_outage = re.search(r'\b(?:run|treat|handle|classify|dispatch)\s+(?:this|it|the\s+job)\s+as\s+(?:an?\s+)?(?:no[ -]+light|low[ -]+light|outage|emergency)\b', current_instructions, re.I)
+    if explicit_outage and re.search(r'\b(?:not|never|do not|don[’\']t)\s+(?:run|treat|handle|classify|dispatch)\b', current_instructions, re.I):
+        return None
+    kind = 'CRQ' if printed.get('crq_id') else 'Outage' if explicit_outage else 'Standard'
+    return {'pid':pid,'wo':printed.get('wo',''),'address':address,'city':city,'market':market,
+            'ntp_due':'','type':kind,
+            'subject':subject,'body':source,'crq_id':printed.get('crq_id',''),'incident_id':'',
+            'printed_identifiers':printed,'_body_dispatch':True,'_incident_check_body':pid_request+'\n'+field_request}
+
+
 def forwarded_port_dispatch(message, attachments, documents):
     """Recognize a generic Job forward only with the current repair, mapped site and node."""
     subject = str(message.get('subject') or '').strip()
@@ -1128,6 +1256,8 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
         'wo': ntp.work_order if ntp else '',
     }, attachments)
     if not (ntp or pid or email_crq or formats.PUSH.search(subject)) and (allow_body_dispatch or morning_light_retry_detail):
+        if allow_body_dispatch and (dispatch := forwarded_cold_install(message, attachments, documents)):
+            return dispatch
         if allow_body_dispatch and (dispatch := forwarded_port_dispatch(message, attachments, documents)):
             return dispatch
         if (allow_body_dispatch or morning_light_retry_detail == LIGHT_RESOLUTION_HOLD) and (dispatch := forwarded_pid_light_dispatch(message, attachments, documents)):
