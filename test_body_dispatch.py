@@ -265,5 +265,80 @@ class DownedCableDispatchTests(unittest.TestCase):
             intake.parse(self.email(), [], allow_body_dispatch=False)
 
 
+
+class MissedMstEmergencyTests(unittest.TestCase):
+    head = 'NODE 2F91E :::::: 901 Example Crest Ln Florence SC :::::: jb#900012'
+    map_docs = [('fixture-plan.pdf', '901\nExample Crest Ln\n2F91E\nFT37')]
+    wo = '1999999000001234'
+
+    def forward(self, urgent='We need to address this ASAP.', current='Forwarded for intake', state=''):
+        body = (
+            f'{current}\nFrom: Coordinator <coord@spectrum.com>\n'
+            f'Subject: [EXTERNAL] FW: {self.head}\n'
+            f'Graycliff,\n{urgent}\n'
+            f'From: Supervisor <sup@spectrum.com>\nSubject: RE: {self.head}\nCan you investigate this no MST?\n'
+            f'From: Tech <tech@spectrum.com>\nSubject: {self.head}\n'
+            'Cold installing this one with a missed MST in the PED.\nNODE 2F91E.\n'
+            'Address : 901 Example Crest Ln Florence SC\nJb# 900012\nAct:9999999000008888\n'
+            f'Wo# {self.wo}\nReason: no tap in the ped just main line wrapped up inside\n{state}'
+        )
+        return message(body,'Fw: [EXTERNAL] FW: '+self.head)
+
+    def test_parse_emergency_and_use_live_on_call_when_new(self):
+        msg=self.forward()
+        with patch.object(intake.graph,'_candidate_document_texts',return_value=self.map_docs), \
+             patch.object(intake,'thread_match',return_value=None), patch.object(intake,'locate',return_value=None):
+            item=intake.message_item(Mock(),msg,[])
+        self.assertEqual((item['type'],item['market'],item['pid'],item['job_number'],item['wo']),
+                         ('Outage','Florence','','900012',self.wo))
+        self.assertNotIn('_defer_on_call',item)
+        roster={'columns':[], 'rows':[{'id':90}]}
+        def get_sheet(sid,**kwargs):
+            return roster if sid==12 else {'rows':[]}
+        store=Mock()
+        store.get_sheet.side_effect=get_sheet
+        store.list_sheets.return_value=[{'name':'Graycliff On Call Rotation','id':12}]
+        active={'Area':'Florence','Start Date':'2000-01-01','End Date':'2099-01-01',
+                'Email':'oncall@example.invalid','Technician':'Current on-call fixture'}
+        with patch.object(intake,'thread_match',return_value=None), patch.object(intake,'locate',return_value=None), \
+             patch.object(intake,'ensure_columns'),patch.object(intake,'vals',return_value=active), \
+             patch.object(intake,'write',return_value={'id':99}) as write:
+            _,_,_,kind,_=intake.save_job_row(store,msg,item,'2'*64,{'created':0},None)
+        self.assertEqual(kind,'Outage')
+        self.assertEqual(write.call_args.args[2]['Assigned Technician'],'Current on-call fixture')
+        self.assertEqual(write.call_args.args[2]['Portal Work Order'],self.wo)
+        self.assertEqual(write.call_args.args[2]['Portal Project ID'],'')
+
+    def test_quoted_generic_or_conflicting_forms_not_promoted(self):
+        for bad in (self.forward(urgent='Can you take a look sometime?'),
+                    self.forward(current='FYI only.'),
+                    self.forward(state='Already replaced; stand down.'),
+                    self.forward() | {'subject':'Re: Fw: '+self.head},
+                    self.forward() | {'subject':'Fw: NODE 2F91E :::::: 901 Example Crest Ln Florence SC :::::: jb#900099'}):
+            with self.subTest(subject=bad['subject'], body=bad['body']['content'][:30]):
+                self.assertIsNone(intake.forwarded_missing_mst_emergency(bad,[],self.map_docs))
+        self.assertIsNone(intake.forwarded_missing_mst_emergency(self.forward(),[],[('fixture-plan.pdf','2F11E\nFT37')]))
+        with self.assertRaisesRegex(ValueError,'no reliable PID'):
+            intake.parse(self.forward(),[],allow_body_dispatch=False,documents=self.map_docs)
+
+    def test_existing_exact_work_order_does_not_open_or_assign_another(self):
+        msg=self.forward()
+        item=intake.parse(msg,[],documents=self.map_docs)
+        assert item['wo']==self.wo
+        store=Mock()
+        current={'id':999}
+        current_values={'Portal Work Order':self.wo,'Portal Job Type':'Outage','Status':'Assigned'}
+        sid=intake.AREA['Florence']
+        with patch.object(intake,'thread_match',return_value=None), \
+             patch.object(intake,'locate',return_value=('Florence',sid,current,current_values)), \
+             patch.object(intake,'ensure_columns'),patch.object(intake,'write') as write:
+            state={'created':0,'updated':0}
+            _,_,row,_,_=intake.save_job_row(store,msg,item,'d'*64,state,None)
+        self.assertEqual(row,current)
+        self.assertEqual(state,{'created':0,'updated':1})
+        self.assertNotIn('Assigned Technician',write.call_args.args[2])
+        store.list_sheets.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

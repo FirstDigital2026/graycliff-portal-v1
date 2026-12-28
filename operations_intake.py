@@ -770,6 +770,95 @@ def verified_regular_assignment(message, attachments, documents):
             'crq_id':printed.get('crq_id',''), 'incident_id':'', 'printed_identifiers':printed,
             '_format_fallback':True, '_verified_work_order':bool(order_ids)}
 
+MISSED_MST_FORWARD_JOB = re.compile(
+    r'\bNODE[ \t]+(?P<node>\d[A-Z]\d{1,3}E)\s*:{3,}\s*'
+    r'(?P<address>'+formats.STREET+r')[ \t]+(?P<city>[A-Za-z][A-Za-z .\x27-]{1,29}?)[ \t,]+SC\s*:{3,}\s*'
+    r'JB[ \t]*#[ \t]*(?P<job>\d{5,10})(?!\d)',
+    re.I,
+)
+
+
+def forwarded_missing_mst_emergency(message, attachments, documents):
+    """Recognize a current urgent Spectrum NODE handoff for a physically missing terminal."""
+    subject = str(message.get('subject') or '').strip()
+    if not re.match(r'^(?:\[EXTERNAL\][ \t]*)?(?:FW|FWD):', subject, re.I):
+        return None
+    identity = MISSED_MST_FORWARD_JOB.fullmatch(LIGHT_FORWARD_PREFIX.sub('', subject).strip())
+    if not identity:
+        return None
+    origin = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').strip().casefold()
+    sender = str(((message.get('sender') or {}).get('emailAddress') or {}).get('address') or '').strip().casefold()
+    if not re.fullmatch(r'[^@\s]+@graycliffent\.com', origin) or (sender and sender != origin):
+        return None
+    payload = message.get('body') or {}
+    raw = str(payload.get('content') or '')
+    if len(raw) > 200_000:
+        return None
+    if str(payload.get('contentType') or '').casefold() == 'html':
+        raw = re.sub(r'<([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})>', r' \1 ', raw, flags=re.I)
+        raw = graph._plain_text(re.sub(r'</(?:div|li|tr)>|<(?:hr|blockquote)\b[^>]*>', '\n', raw, flags=re.I))
+    source = raw.replace('\r\n', '\n').replace('\r', '\n').replace('\xa0', ' ').replace('**', '')
+    headers = list(LIGHT_FORWARD_HEADER.finditer(source))
+    if not 2 <= len(headers) <= 8:
+        return None
+    outer = source[:headers[0].start()]
+    if BODY_DISPATCH_STOP.search(outer) or re.search(r'(?im)^[ \t]*(?:FYI(?: only)?|for your information(?: only)?)[ .!]*$', outer):
+        return None
+    if not re.search(r'(?i)\b[A-Z0-9._%+-]+@(?:spectrum|charter)\.com\b',source[headers[0].start():]):
+        return None
+    identity_key = lambda m: (m['node'].upper(), normalized_address(m['address']), m['city'].strip().casefold(), m['job'])
+    key = identity_key(identity)
+    blocks = []
+    for i, header in enumerate(headers):
+        block = source[header.end():headers[i+1].start() if i+1<len(headers) else len(source)]
+        start = re.search(r'(?im)^[ \t]*Subject:[ \t]*', block)
+        if not start:
+            return None
+        match = MISSED_MST_FORWARD_JOB.match(LIGHT_FORWARD_PREFIX.sub('',block[start.end():].lstrip()))
+        if not match or identity_key(match) != key:
+            return None
+        normalized_block = LIGHT_FORWARD_PREFIX.sub('',block[start.end():].lstrip())
+        content = normalized_block[match.end():].strip()
+        if BODY_DISPATCH_STOP.search(content) or formats.resolved_incident(content):
+            return None
+        blocks.append(content)
+    # Urgency must be the current forward's instruction, not an old reply.
+    urgent = r'\b(?:(?:we[ \t]+)?need[ \t]+to[ \t]+(?:address|repair|fix|replace)[ \t]+(?:this|it)|please[ \t]+(?:address|repair|fix|replace|dispatch|send)[^.\n]{1,80}?)\s+ASAP\b'
+    if not re.search(urgent, outer+'\n'+blocks[0], re.I):
+        return None
+    core = blocks[-1]
+    if not (re.search(r'\bcold[ -]+install(?:ing)?\b[^.\n]{0,105}\bmiss(?:ed|ing)\s+MST\b',core,re.I)
+            and re.search(r'\bno\s+(?:tap|MST|terminal)\s+in\s+(?:the\s+)?(?:ped(?:estal)?|box)\b',core,re.I)):
+        return None
+    field_sites = {(normalized_address(m['address']),m['city'].strip().casefold())
+                   for m in re.finditer(r'(?im)^[ \t]*Address[ \t]*:[ \t]*(?P<address>'+formats.STREET+
+                       r')[ \t,]+(?P<city>[A-Za-z][A-Za-z .\x27-]{1,29}?)[ \t,]+SC(?:[ \t]+\d{5})?[ .\t]*$', core)}
+    jobs = set(re.findall(r'(?im)^[ \t]*JB[ \t]*#[ \t]*(\d{5,10})[. \t]*$',core))
+    work_orders = set(re.findall(r'(?im)^[ \t]*WO[ \t]*#[ \t]*(\d{8,20})[. \t]*$',core))
+    nodes = {m.upper() for m in re.findall(r'(?im)^[ \t]*Node[ \t:#-]+(\d[A-Z]\d{1,3}E)[. \t]*$',core)}
+    if field_sites != {(key[1],key[2])} or jobs != {key[3]} or len(work_orders) != 1 or nodes != {key[0]}:
+        return None
+    # Keep unmistakable printed evidence authoritative, without inferring a
+    # terminal from a map carrying several FT labels or inventing a PRISM ID.
+    address,city = identity['address'].strip(),identity['city'].strip().title()
+    wo=next(iter(work_orders))
+    printed=evidence.printed_identifiers(documents,address,{'wo':wo},attachments)
+    if (printed.get('wo') and printed['wo']!=wo or printed.get('pid') or printed.get('crq_id')
+            or printed.get('address') and normalized_address(printed['address'])!=key[1]
+            or printed.get('city') and printed['city'].strip().casefold()!=key[2]):
+        raise ValueError('Missed MST emergency conflicts with the attached work evidence. Office review required.')
+    if not any(filename.lower().endswith('.pdf') and
+               re.search(r'\b'+re.escape(key[0])+r'\b', text,re.I) and re.search(r'\bFT[ \t]*\d+\b',text,re.I)
+               for filename,text in documents):
+        return None
+    market=formats.EXTRA_CITIES.get(key[2]) or graph._market_for(city,address)
+    if not market:
+        return None
+    return {'pid':'','job_number':key[3],'wo':wo,'address':address,'city':city,'market':market,
+            'ntp_due':'','type':'Outage','subject':subject,'body':source,'incident_id':'','crq_id':'',
+            '_body_dispatch':True,'_incident_check_body':core}
+
+
 def forwarded_cold_install(message, attachments, documents):
     """Recognize the current cold-install port activation assignment, not quoted FYI."""
     subject = str(message.get('subject') or '').strip()
@@ -1256,6 +1345,8 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
         'wo': ntp.work_order if ntp else '',
     }, attachments)
     if not (ntp or pid or email_crq or formats.PUSH.search(subject)) and (allow_body_dispatch or morning_light_retry_detail):
+        if allow_body_dispatch and (dispatch := forwarded_missing_mst_emergency(message, attachments, documents)):
+            return dispatch
         if allow_body_dispatch and (dispatch := forwarded_cold_install(message, attachments, documents)):
             return dispatch
         if allow_body_dispatch and (dispatch := forwarded_port_dispatch(message, attachments, documents)):
