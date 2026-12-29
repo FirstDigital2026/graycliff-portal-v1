@@ -13,7 +13,7 @@ import operations_intake as intake
 SETTING = 'GRAYCLIFF_INTAKE_REPLAY'
 LIMIT = 24 * 1024 * 1024
 COLUMNS = list(dict.fromkeys(['Task Name','City','Status','Due Date','Notes','Portal Printed Identifiers',
-                             'Portal Planned Date','Portal Work Shift',*intake.EXTRA]))
+                             'Portal Planned Date','Portal Work Shift','Portal Hold Reason','Portal Hold Waiting',*intake.EXTRA]))
 
 
 def fingerprint(s):
@@ -106,6 +106,13 @@ def verdict(message, attachments):
             out.append([code,area,kind,*[fingerprint(value)[:12] if value else '-' for value in (
                 intake.normalized_address(part.get('address') or ''),fields.get('Portal Project ID'),
                 fields.get('Portal Work Order'),fields.get('Portal CRQ ID'))]])
+            if part.get('_pending_order'):
+                if (fields.get('Status')!='On hold' or not fields.get('Portal Hold Reason')
+                        or not fields.get('Portal Hold Waiting') or any(fields.get(k) for k in
+                        ('Assigned Technician','Portal Claimed By','Portal Assigned At','Due Date',
+                         'Portal Planned Date','Portal NTP Due Date','Portal Email Due Date'))):
+                    return ['unsafe']
+                out[-1].append('on-hold')
         return out
     except Exception as exc:
         return [category(exc)]
@@ -145,7 +152,8 @@ def examine(token,message):
         else:
             attachments = graph.list_attachments(token,message['id'],inline_content=False)
     attachments = intake.formats.enrich_push_parent(token,message,attachments)
-    return verdict(message,attachments)
+    from intake_site_recovery import hydrate
+    return verdict(message,hydrate(token,message,attachments))
 
 
 def run(selection):

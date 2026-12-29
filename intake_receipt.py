@@ -37,6 +37,9 @@ def finish(store,db,token,jobkey,key,*,expected_route=None,separate=False):
         sheet=store.get_sheet(sid,force=True);record=next((r for r in sheet['rows'] if str(r['id'])==rid),None)
         if not record:raise ValueError('New job no longer exists.')
         values=intake.vals(sheet,record)
+        from intake_tracking import office_hold
+        if office_hold(values):
+            raise ValueError('A job on office hold cannot be acknowledged.')
         if values.get('Portal Intake Key')!=key:raise ValueError('Receipt source does not identify this new job.')
         class SourceStore:
             def list_row_attachments(self,sheet_id,row_id):
@@ -192,6 +195,9 @@ def recover_selected(store, db, token, ledger, raw):
         rows = [r for r in sheet['rows'] if str(r['id']) == rid]
         if len(rows) != 1 or intake.vals(sheet,rows[0]).get('Portal Intake Key') != key:
             raise ValueError('An approved job no longer identifies the same original source.')
+        from intake_tracking import office_hold
+        if office_hold(intake.vals(sheet,rows[0])):
+            raise ValueError('A job on office hold cannot be acknowledged.')
         attachments = [a for a in store.list_row_attachments(sid,int(rid))
                        if a.get('name') in intake.review_source_names(key)]
         if len(attachments) != 1:

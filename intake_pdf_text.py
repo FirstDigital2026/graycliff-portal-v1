@@ -54,7 +54,7 @@ def read_text(raw):
     return '\n'.join(layout)
 
 
-def map_site_annotations(raw):
+def map_site_annotations(raw, *, design=False):
     """Read only bounded FreeText map site/node labels, not PDF actions."""
     reader = PdfReader(io.BytesIO(raw))
     if len(reader.pages) > MAX_PAGES:
@@ -70,6 +70,13 @@ def map_site_annotations(raw):
             if str(ann.get('/Subtype')) != '/FreeText':
                 continue
             text = str(ann.get('/Contents', '')).replace('\r\n', '\n').replace('\r', '\n').strip()
+            if design:
+                compact = ' '.join(text.split())
+                if len(compact) <= 160 and re.fullmatch(
+                        r'\d{7,12} (?:BEFORE|AFTER) (?:NODE *: *|NODE )?\d[A-Z]\d{1,3}E '
+                        r'(?:INSTANCE *: *|INSTANCE )?[A-Z]{3,8} PAGE \d+ *(?:OF|/) *\d+', compact, re.I):
+                    labels.append(compact.upper())
+                continue
             if len(text) <= 250 and re.fullmatch(r'\d{1,6}[^\n]{3,150},[ \t]*SC[ \t]+\d{5}[ \t]*\n[ \t]*Node[ \t:#-]+\d[A-Z]\d{1,3}E', text, re.I):
                 labels.append(text)
     return '\n\n'.join(labels)
@@ -89,6 +96,9 @@ if __name__ == '__main__':
         import resource
         apply_reader_limit(resource)
     raw = sys.stdin.buffer.read()
-    result = map_site_annotations(raw) if '--map-site-labels' in sys.argv else read_text(raw)
+    if '--design-labels' in sys.argv:
+        result = map_site_annotations(raw, design=True)
+    else:
+        result = map_site_annotations(raw) if '--map-site-labels' in sys.argv else read_text(raw)
     sys.stdout.buffer.write(result.encode('utf-8'))
 
