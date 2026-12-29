@@ -12,9 +12,16 @@ _PUSH = r'(?:push[ -]light|light[ -]push)'
 _JOB = r'(?:job|assignment|project|work order|dispatch|outage|request|PID|PRISM|WO|CRQ|'+_PUSH+r')'
 _CANCEL = re.compile(
     r'\b(?:remove|pull|drop|take|delete)\b[^!;?]{0,130}?\b'+_QUEUE+r'\b'
-    r'|\b(?:cancel|withdraw|disregard|remove|delete|drop) (?:this |that |the |our |your )?'+_JOB+
+    r'|\b(?:cancel|withdraw|disregard|ignore|remove|delete|drop) (?:this |that |the |our |your )?'+_JOB+
     r'\b(?! (?:file|photo|picture|attachment|note|code|number|name|label|folder|line item)s?\b)'
-    r'|\b(?:'+_JOB+r'|this|it) (?:has been |is |was )?(?:cancelled|canceled|withdrawn|no longer needed)\b'
+    r'|\b(?:'+_JOB+r'|(?:this|that)(?: one)?|it) (?:has been |is |was )?(?:cancelled|canceled|withdrawn|no longer needed)\b'
+    r'|\b(?:no longer (?:need|require)|(?:do not|don\'t) (?:need|require)|no need (?:for|to (?:send|dispatch))) '
+    r'(?:(?:a|an|your|the|our|this|that|any|another) )?(?:fiber )?(?:crew|splicer|truck|technician|tech|dispatch|repair|job|work|help|service|anyone|anybody)s?\b'
+    r'|\bno longer need (?:you|your team) to (?:send|come|go|splice|dispatch|work|handle|do)\b'
+    r'|\b(?:crews?|splicers?|techs?|dispatch|work|repairs?) (?:is |are )?no longer (?:needed|required)\b'
+    r'|\b(?:disregard|ignore) (?:this|that|the) (?:one|email|message|request)\b'
+    r'|\b(?:stand down|stop work|call off (?:the |your )?(?:dispatch|crew|job|work))\b'
+    r'|^(?:please )?stop[.!]?$'
     r'|\b(?:cancel|withdraw|disregard|remove|delete) (?:the |this )?(?:\d{7,12}|'+formats.STREET+r')\b'
     r'|(?:^|[.!:,] )(?:(?:please|kindly) )?(?:cancel(?:led|ed)?|withdrawn|disregard)'
     r'(?: this(?: one)?)?(?=[.!,]|$)', re.I)
@@ -56,7 +63,7 @@ def _instruction(message):
     direct = assignments.cover_note(dict(message,body={'content':top}))
     note = ' '.join(direct.split()).replace('\u2019', "'")
     note = re.sub(r"\b(?:do not|don't|never|no need to) (?:please )?"
-                  r'(?:cancel|withdraw|disregard|remove|pull|take|delete|drop|change|replace|update)\b',
+                  r'(?:cancel|withdraw|disregard|ignore|stand down|stop work|call off|remove|pull|take|delete|drop|change|replace|update)\b',
                   'keep', note, flags=re.I)
     if _CANCEL.search(note):
         return 'cancellation or removal', note

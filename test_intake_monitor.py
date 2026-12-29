@@ -61,6 +61,38 @@ class Monitor(unittest.TestCase):
         self.assertFalse(stats.get('watchErrors'),stats)
         return stats
 
+    def test_readiness_private_once_per_change_and_recurs_after_clear(self):
+        sid=op.AREA['Florence']
+        self.sheets[sid]=sheet(dict(self.job,**{'Portal Field Document Review':'Office note\n[Field files] Private file description'}))
+        for _ in range(4):
+            self.assertEqual(self.run_pass()['fieldWarnings'],1)
+        self.assertEqual(len(self.messages),1)
+        self.assertNotIn('Private file description',self.messages[0].get_content())
+        self.assertEqual(str(self.messages[0]['To']),alerts.RECIPIENT)
+        self.assertFalse(self.messages[0]['Cc'] or self.messages[0]['Bcc'])
+        self.sheets[sid]=sheet(dict(self.job,**{'Portal Field Document Review':'Office note'}))
+        self.assertEqual(self.run_pass()['fieldWarnings'],0)
+        self.sheets[sid]=sheet(dict(self.job,**{'Portal Field Document Review':'[Field files] Private file description'}))
+        self.run_pass()
+        self.assertEqual(len(self.messages),2)
+        self.store._request.assert_not_called()
+
+    def test_crq_expiry_eastern_with_overnight_and_inactive_rows(self):
+        sid=op.AREA['Florence']
+        site={'Portal Planned Date':'2026-01-31','Portal Work Shift':'Night','Portal Job Type':'CRQ',
+              'Status':'On hold','Portal Hold Reason':'Waiting','Task Name':'Test site'}
+        self.sheets[sid]=sheet(site,dict(site,Status='Canceled'),dict(site,Done=True),
+            dict(site,**{'Task Name':''}),dict(site,**{'Portal Job Type':'Project'}))
+        self.now=datetime(2026,2,1,12,59,tzinfo=timezone.utc)
+        self.quiet['Last Checked']=self.age(1)
+        self.assertEqual(self.run_pass()['windowWarnings'],0)
+        self.now+=timedelta(minutes=1)
+        self.assertEqual(self.run_pass()['windowWarnings'],1)
+        self.run_pass()
+        self.assertEqual(len(self.messages),1)
+        self.assertIn('replacement window',self.messages[0].get_content())
+        self.store._request.assert_not_called()
+
     def test_all_folders_and_dedup(self):
         self.pages=[[self.message,dict(self.message,isDraft=True)],[dict(self.message,id='moved'),
                      dict(self.message,id='other',internetMessageId='other',**{'from':{'emailAddress':{'address':'a@graycliffent.com.invalid'}}})]]

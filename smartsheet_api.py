@@ -268,8 +268,46 @@ class SmartsheetClient:
         return result
 
     def list_row_attachments(self, sheet_id: int, row_id: int) -> list[dict[str, Any]]:
-        payload = self._request("GET", f"/sheets/{sheet_id}/rows/{row_id}/attachments")
-        return payload.get("data", [])
+        """Return the complete row or fail for a retry, never a partial page."""
+        path = f"/sheets/{sheet_id}/rows/{row_id}/attachments"
+        files, seen = [], set()
+        total = pages = None
+        page = 1
+        while True:
+            payload = self._request("GET", path, query={"page": page, "pageSize": 100})
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise SmartsheetError("Invalid row attachment response.")
+            batch = payload["data"]
+            try:
+                reported = int(payload.get("pageNumber", page))
+                count = int(payload["totalCount"]) if "totalCount" in payload else total
+                size = int(payload.get("pageSize", 100))
+                last = int(payload["totalPages"]) if "totalPages" in payload else pages
+            except (TypeError, ValueError) as exc:
+                raise SmartsheetError("Invalid attachment pagination.") from exc
+            if (reported != page or size < 1 or total is not None and count != total
+                    or pages is not None and last != pages):
+                raise SmartsheetError("Attachment pagination changed during retrieval.")
+            total, pages = count, last
+            for attachment in batch:
+                aid = str(attachment.get("id", "")) if isinstance(attachment, dict) else ""
+                if not aid.isdecimal() or aid in seen:
+                    raise SmartsheetError("Missing or repeated row attachment ID.")
+                seen.add(aid)
+                files.append(attachment)
+            if pages is not None:
+                done = page >= pages
+            elif total is not None:
+                done = len(files) >= total
+            else:
+                done = len(batch) < size
+            if done:
+                if total is not None and len(files) != total:
+                    raise SmartsheetError("Incomplete attachment count. Retry the row.")
+                return files
+            if not batch or page >= 1000:
+                raise SmartsheetError("Incomplete attachment pages. Retry the row.")
+            page += 1
 
     def download_attachment(
         self,

@@ -91,9 +91,9 @@ def category(exc):
     return 'review'
 
 
-def verdict(message, attachments):
+def verdict(message, attachments, boards=None):
     try:
-        result = simulate(message,attachments)
+        result = simulate(message,attachments,boards)
         if not result:
             return ['financial']
         out = []
@@ -132,7 +132,7 @@ def config(raw, now):
     return start,end,expiry,{k:i for i,k in enumerate(keys)},spec['run']
 
 
-def examine(token,message):
+def examine(token,message,boards=None):
     metadata = graph.list_attachment_metadata(token,message['id'])
     total = sum(int(a.get('size') or 0) for a in metadata if not a.get('isInline')
                 or not str(a.get('contentType') or '').lower().startswith('image/'))
@@ -153,7 +153,7 @@ def examine(token,message):
             attachments = graph.list_attachments(token,message['id'],inline_content=False)
     attachments = intake.formats.enrich_push_parent(token,message,attachments)
     from intake_site_recovery import hydrate
-    return verdict(message,hydrate(token,message,attachments))
+    return verdict(message,hydrate(token,message,attachments),boards)
 
 
 def run(selection):
@@ -167,6 +167,7 @@ def run(selection):
         '$select':'id,subject,receivedDateTime,body,bodyPreview,hasAttachments,internetMessageId,conversationId,from,sender,toRecipients,ccRecipients'})
     url = f'{graph.GRAPH_ROOT}/users/{mailbox}/messages?{query}'
     pending = []
+    threads = {}
     def flush():
         if pending:
             print('Replay '+run_id+' '+json.dumps(pending,separators=(',',':')),flush=True)
@@ -181,7 +182,15 @@ def run(selection):
                 continue
             index = wanted.pop(key)
             try:
-                result = examine(token,message)
+                # Reuse an in-memory board only for a selected cold-install
+                # conversation, so later instructions must update the same row.
+                boards = None
+                thread = message.get('conversationId')
+                if thread and intake.subject_key(message.get('subject',''))=='cold install':
+                    if thread not in threads:
+                        threads[thread]=SimulatedBoards()
+                    boards=threads[thread]
+                result = examine(token,message,boards)
             except Exception as exc:
                 result = [category(exc)]
             pending.append([index,result])
@@ -194,6 +203,61 @@ def run(selection):
     print('Replay '+run_id+' remaining '+str(len(wanted)),flush=True)
 
 
+def office_replay(selection,windows):
+    """Apply the same checks to selected originals, without any live board or mail write."""
+    import intake_direct as direct
+    start,end,expiry,wanted,run_id=selection
+    owner=json.loads(os.environ[direct.SETTING])['mailbox'].casefold()
+    if not re.fullmatch(r'[\w.+-]+@firstdigitalsc\.com',owner) or owner==graph.mailbox():
+        return
+    token=graph.access_token()
+    root=graph.GRAPH_ROOT+'/users/'+urllib.parse.quote(owner,safe='')
+    def rows():
+        # A few selected time windows avoid enumerating weeks of unrelated mail.
+        for low,high in windows:
+            left,right=direct._time(low),direct._time(high)
+            if not start<=left<right<=end:
+                raise ValueError()
+            yield from direct._metadata(token,root,left,right)
+    for info in rows():
+        if datetime.now(timezone.utc)>=expiry or not wanted:
+            break
+        key=fingerprint(info.get('internetMessageId',''))
+        if key not in wanted:
+            continue
+        idx=wanted.pop(key)
+        stage='routing'
+        try:
+            if not direct.direct(info,owner):
+                raise ValueError()
+            msg=direct._get(token,root,info)
+            if msg['internetMessageId']!=info['internetMessageId'] or not direct.direct(msg,owner):
+                raise ValueError()
+            stage='screen'
+            if not direct.candidate(msg):
+                raise ValueError()
+            stage='evidence'
+            boards=SimulatedBoards()
+            prepared=direct.prepare(boards,token,root,msg,())
+            if not prepared:
+                raise ValueError()
+            msg,files,item=prepared
+            stage='link'
+            if intake.thread_match(boards,msg) or intake.locate(boards,item):
+                raise ValueError()
+            item['_packet_target']=None
+            stage='row'
+            count={'created':0,'updated':0}
+            _,_,_,kind,_=intake.save_job_row(boards,msg,item,fingerprint(info['internetMessageId']),count,None)
+            result=['new' if count['created']==1 else 'unexpected',item.get('market'),kind,
+                *[fingerprint(value)[:12] if value else '-' for value in
+                  (intake.normalized_address(item['address']),item.get('pid'),item.get('wo'))]]
+        except Exception as exc:
+            result=[stage,category(exc)]
+        print('Replay '+run_id+' '+json.dumps([[idx,result]],separators=(',',':')),flush=True)
+    print('Replay '+run_id+' remaining '+str(len(wanted)),flush=True)
+
+
 # Run only as a standalone, explicitly selected diagnostic. Never from the scheduler.
 if __name__=='__main__':
     try:
@@ -203,6 +267,14 @@ if __name__=='__main__':
         # The isolated PDF worker sets its own 320 MiB cap. A lower inherited
         # hard limit would prevent the worker from even starting its reader.
         resource.setrlimit(resource.RLIMIT_AS,(256*1024**2,320*1024**2))
-        run(config(os.environ[SETTING],datetime.now(timezone.utc)))
+        raw=os.environ[SETTING]
+        selected=config(raw,datetime.now(timezone.utc))
+        extra=json.loads(raw).get('office')
+        if extra:
+            try:
+                office_replay(config(json.dumps(extra),datetime.now(timezone.utc)),extra['windows'])
+            except Exception as exc:
+                print('Office replay stopped',type(exc).__name__,flush=True)
+        run(selected)
     except Exception:
         print('Replay stopped without changing live records.',flush=True)
