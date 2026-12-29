@@ -1277,21 +1277,6 @@ init_db()
 start_scheduler()
 
 
-if os.getenv('GRAYCLIFF_INTAKE_REPLAY', '').strip():
-    def run_selected_diagnostic():
-        import subprocess
-        import sys
-        from datetime import timezone
-        import intake_replay
-        try:
-            intake_replay.config(os.environ[intake_replay.SETTING],datetime.now(timezone.utc))
-            subprocess.Popen([sys.executable, '-B', str(Path(intake_replay.__file__).resolve())],
-                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
-        except Exception:
-            print('Replay disabled: invalid selection or unavailable process.',flush=True)
-    run_selected_diagnostic()
-
-
 @app.route("/healthz")
 def healthz():
     return {"ok": True, "app": APP_NAME}, 200

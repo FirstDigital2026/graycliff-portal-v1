@@ -273,6 +273,56 @@ class Monitor(unittest.TestCase):
         self.assertNotIn('provider payload',str(log.call_args))
         self.assertFalse(self.messages)
 
+    def test_reporting_lock_retries_only_the_snapshot(self):
+        case=delivery.Delivery()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        busy=sqlite3.OperationalError('busy writer')
+        busy.sqlite_errorcode=sqlite3.SQLITE_BUSY
+        with patch('financial_workflow.monitor',side_effect=[busy,None]) as health, \
+             patch('time.sleep'),patch.object(watch,'interrupted') as incident, \
+             patch.object(watch,'reconcile') as scan:
+            result=op.run(case.store,case.db,monitor_intake=True)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['healthDBRetry'],1)
+        self.assertNotIn('financialMonitorDeferred',result)
+        self.assertEqual(health.call_count,2)
+        self.assertEqual(result['created'],1)
+        case.list_recent_messages.assert_called_once()
+        scan.assert_called_once()
+        incident.assert_not_called()
+
+    def test_failed_reports_do_not_skip_direct_mail_or_create_false_alerts(self):
+        case=delivery.Delivery()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        with patch('financial_workflow.monitor',side_effect=RuntimeError('sensitive details')), \
+             patch('billing_recaps.sync_sheet',side_effect=TimeoutError('sensitive details')), \
+             patch('intake_direct.check_direct') as direct,patch.object(watch,'interrupted') as incident, \
+             patch.object(watch,'reconcile') as scan,patch('builtins.print') as log:
+            result=op.run(case.store,case.db,monitor_intake=True)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['financialMonitorDeferred'],1)
+        self.assertEqual(result['recapSyncDeferred'],1)
+        self.assertNotIn('sensitive details',str(log.call_args_list))
+        self.assertEqual(result['created'],1)
+        case.list_recent_messages.assert_called_once()
+        direct.assert_called_once()
+        scan.assert_called_once()
+        incident.assert_not_called()
+
+    def test_real_mail_failure_still_alerts_if_reporting_fails(self):
+        case=delivery.Delivery()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.list_recent_messages.side_effect=TimeoutError('mailbox error')
+        with patch('financial_workflow.monitor',side_effect=RuntimeError('other error')), \
+             patch.object(watch,'interrupted') as incident,patch('builtins.print'):
+            with self.assertRaisesRegex(TimeoutError,'mailbox error'):
+                op.run(case.store,case.db,monitor_intake=True)
+        incident.assert_called_once()
+        self.assertEqual(len(case.store.rows),0)
+
     def test_loop_continues_after_early_failure_and_bad_objects(self):
         case=delivery.Delivery()
         self.addCleanup(case.doCleanups)

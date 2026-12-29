@@ -2896,6 +2896,30 @@ def intake_alert_detail(db, token, key, message, detail, *, regular=False, job_k
     return detail + (' Office alert: '+alert+'.' if alert else '')
 
 
+def _record_inbox_health(db,ok,stats):
+    """A reporting write must neither reverse a completed poll nor hide its failure."""
+    import time
+    from financial_workflow import monitor
+    for attempt in range(2):
+        try:
+            if ok:
+                monitor(db,True)
+            else:
+                monitor(db,False,'Automatic inbox check failed. Retained originals and pending emails are preserved.')
+            return
+        except Exception as exc:
+            # Retry only this idempotent local receipt. Never repeat Graph or board calls.
+            code=getattr(exc,'sqlite_errorcode',0) or 0
+            if (not attempt and isinstance(exc,sqlite3.OperationalError)
+                    and (code & 255) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)):
+                stats['healthDBRetry']=1
+                time.sleep(0.5)
+                continue
+            stats['financialMonitorDeferred']=1
+            print('Inbox reporting snapshot deferred:',type(exc).__name__,flush=True)
+            return
+
+
 def run(store, db, *, monitor_intake=False):
     # Three historical services use this repository. Only one may consume Inbox.
     if os.getenv('RENDER_SERVICE_ID','') != 'srv-d9p0jflbedkc73ds5tn0':
@@ -3281,23 +3305,27 @@ def run(store, db, *, monitor_intake=False):
             clean_legacy_mail_folders(store, db, token, review, failed, imported, ledger, stats)
         except Exception:
             stats['legacyFolderCleanupDeferred'] = 1
-        from billing_recaps import sync_sheet as sync_recap_sheet
-        sync_recap_sheet(store,db)
         if monitor_intake:
             from intake_direct import check_direct
             check_direct(store,db,token,sid,stats,withdrawn)
             from intake_monitor import reconcile
             reconcile(store,db,token,sid,stats)
+        # Recap publication is reconciled by stable record key on the next poll.
+        # It is not a prerequisite for checking either mailbox.
+        try:
+            from billing_recaps import sync_sheet as sync_recap_sheet
+            sync_recap_sheet(store,db)
+        except Exception as exc:
+            stats['recapSyncDeferred']=1
+            print('Recap synchronization deferred:',type(exc).__name__,flush=True)
+        _record_inbox_health(db,True,stats)
         audit(store,sid,'SYSTEM',Subject='Graycliff mailbox connection',State='Connected',Detail='Inbox checked. '+json.dumps({'regularFallback':True,**stats}))
-        from financial_workflow import monitor
-        monitor(db,True)
         return {'ok':True,'configured':True,**stats,'message':'Mailbox intake checked the operational area sheets.'}
     except Exception:
-        from financial_workflow import monitor
         if monitor_intake:
             from intake_monitor import interrupted
             interrupted(db,token,stats)
-        monitor(db,False,'Automatic inbox check failed. Retained originals and pending emails are preserved.')
+        _record_inbox_health(db,False,stats)
         if sid:
             try:
                 audit(store,sid,'SYSTEM',Subject='Graycliff mailbox connection',State='Connection error',Detail='Automatic intake requires attention. Emails remain in the mailbox for review.')
