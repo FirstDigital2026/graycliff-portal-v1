@@ -87,6 +87,18 @@ def validate_new_light_forward(message, item):
         raise ValueError('The current light dispatch does not confirm the service address.')
 
 
+def withheld_instruction(text):
+    """An explicit duplicate or withheld release cannot start new work."""
+    text = ' '.join(text.split()).replace('\u2019', "'")
+    text = re.sub(r"\b(?:do not|don't|never) (?:ignore|disregard)\b", 'keep', text, flags=re.I)
+    return bool(re.search(
+        r"\b(?:please\s+)?(?:disregard|ignore)\s+(?:this|that|the)(?:\s+(?:one|job|request|assignment|email|order|message))?(?=\s*(?:[.!?,;]|$))"
+        r"|\bduplicate[ ,.-]+(?:please\s+)?(?:ignore|disregard|do not (?:open|dispatch))\b"
+        r"|\b(?:pending (?:funding|authorization)|(?:awaiting|waiting (?:for|on)) (?:funding|(?:final )?approval|authorization)|"
+        r"(?:funding|authorization|approval) (?:is |has been )?(?:still )?(?:pending|denied|withheld)|"
+        r"(?:job|work|funding|request|order) (?:is |has )?not (?:yet |been )?approved)\b", text, re.I))
+
+
 def assignment_allowed(subject, text):
     import operations_intake as op
     sample = re.sub(r'\s+', ' ', subject+'\n'+text).replace('\u2019', "'")
