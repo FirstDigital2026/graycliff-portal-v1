@@ -49,6 +49,16 @@ class OutageEvidence(unittest.TestCase):
         item = self.recognize(forward(report=REPORT+' Previous PID 7999111. WO 123455644324111.'))
         self.assertEqual((item['pid'],item['wo']),('',''))
 
+    def test_flattened_survey_has_no_phantom_cross_street(self):
+        table = ("Please roll a splicer to 77 Example Rd, Florence, SC 29501.\n"
+                 "Survey Info PRISM ID: 7999111 Address: 77 Example Rd City/State/Zip: Florence, SC 29501 "
+                 "Total Project Cost: 0 Cross Street: Input Date: 10/10/26\n"
+                 "Example Person, Construction Coordinator 555-555-0100\n198 Business Rd, Aiken, SC")
+        item = self.recognize(forward(table,html=True))
+        self.assertEqual((item['address'],item['city'],item['pid']),("77 Example Rd","Florence","7999111"))
+        with self.assertRaises(ValueError):
+            self.recognize(forward(table.replace('Input Date:', '15 Another Rd, Aiken, SC Input Date:'),html=True))
+
     def test_outer_table_loses_its_separator_in_outlook(self):
         for html in (True, False):
             for company in ("Graycliff Enterprise Solutions, LLC", "Communications & Broadband Services"):
