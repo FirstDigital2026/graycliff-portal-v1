@@ -281,6 +281,13 @@ class Direct(unittest.TestCase):
         self.assertGreaterEqual(stats['directMetadataErrors'],1)
         self.report.assert_called_once()
 
+    def test_old_forwarded_permanent_repair_is_not_a_new_dispatch(self):
+        self.msg['subject']='FW: NTP for permanent repair'
+        self.msg['body']={'content':'<p>Sent: Thursday, March 11, 2021 7:15 AM</p><p>Permanent repair</p>'}
+        self.assertEqual(self.run_pass()['directAlerts'],1)
+        self.save.assert_not_called()
+        self.report.assert_called_once()
+
     def test_retrospective_ntp_not_redispatched(self):
         self.msg.update(subject='NTP for PID '+PID,body={'content':'The work was completed on Tuesday.'})
         self.assertEqual(self.run_pass()['directAlerts'],1)

@@ -68,6 +68,44 @@ def _construction(m, files, note, received):
     return result
 
 
+
+def _enclosure(body,subject,received,item):
+    """A fresh lid request may cite an older coordination thread or a nearby job.
+
+    Only a current instruction naming the same site as the subject can start
+    a record. An older quote can corroborate the city, never authorize a visit.
+    """
+    import operations_intake as op
+    heading=re.fullmatch('('+assignments._STREET+r')\s+splice\s+encl[a-z]{4,6}',op.subject_key(subject),re.I)
+    if not heading or item.get('pid') or item.get('wo') or item.get('crq_id'):
+        return None
+    pieces=re.split(r'(?im)^From:\s*',body,maxsplit=2)
+    latest=_chain('\nFrom: '+pieces[1],subject,received) if len(pieces)==3 else []
+    if len(latest)!=1:
+        return None
+    top=' '.join(latest[0][1].split())
+    if (not re.search(r'\bplease (?:have (?:the |a )?splicer )?(?:put|replace|secure)\b.{0,50}\blid\b.{0,48}\b(?:enclosure|fosc)\b',top,re.I)
+            or _STOP.search(top) or not assignments.assignment_allowed(subject,top)
+            or assignments.withheld_instruction(top)):
+        return None
+    sites=re.findall(r'\baddress\s*(?:is|:)\s*('+assignments._STREET+r')\b',top,re.I)
+    if len(sites)!=1 or op.normalized_address(sites[0])!=op.normalized_address(heading[1]):
+        return None
+    matches={(s[2].strip().title(),s[3].upper()) for s in _SITE.finditer(pieces[2])
+             if op.normalized_address(s[1])==op.normalized_address(heading[1])}
+    if len(matches)!=1:
+        return None
+    city,state=matches.pop()
+    market=orders._market(city,state)
+    if (not market or item.get('market') and item['market']!=market
+            or item.get('address') and op.normalized_address(item['address'])!=op.normalized_address(heading[1])):
+        return None
+    return dict(pid='',wo='',crq_id='',incident_id='',address=heading[1].title(),market=market,
+                city=city,subject=subject,body=body,type='Standard',ntp_due='',verified_work_package=True,
+                _pending_order=True,_pending_reason='Enclosure lid repair. Verify the prior visit before assigning.',
+                _waiting_for='Confirm the lid has not already been secured and approve the visit.')
+
+
 def recover(m, files, item):
     import intake_direct as direct
     import operations_intake as op
@@ -92,12 +130,23 @@ def recover(m, files, item):
     preface = re.split(r'(?im)^[ \t]*(?:\. *(?:\||$)|get (?:\[)?outlook for|sent from my\b)',
                        assignments.current(m)[0],maxsplit=1)[0].strip(' .|*\r\n\t')
     if preface:
-        return None
+        # Outlook collapses the signature table into a name and job title.
+        # Only a name matching the sender may start that signature.
+        display=' '.join(str(m['from']['emailAddress'].get('name','')).split())
+        normalized=' '.join(re.sub(r'[\W_]+',' ',preface).split())
+        signer=' '.join(re.sub(r'[\W_]+',' ',display).split())
+        if (not signer or not re.match(re.escape(signer)+r'\s*(?:manager project|field supervisor|project manager)\b',
+                                       normalized,re.I)
+                or _STOP.search(preface) or not assignments.assignment_allowed(subject,preface)
+                or assignments.withheld_instruction(preface)):
+            return None
     raw = re.sub(r'<([\w.+%-]+@[\w.-]+)>',r' \1 ',raw)
     text = graph._plain_text(re.sub(r'</(?:div|li|tr)>|<hr\b[^>]*>', '\n', raw,flags=re.I))
     body = text.replace('\r','').replace('\xa0',' ').replace('**','')
     body='\n'.join(line.strip() for line in body.splitlines() if line.strip())
     body=re.sub(r'(?im)^(From|Sent|To|Cc|Subject)\s*:\s*',r'\1: ',body)
+    if re.search(r'\bsplice\s+encl[a-z]+$',subject,re.I):
+        return _enclosure(body,subject,received,item or {})
     chain = _chain(body,subject,received)
     if not chain:
         return None
