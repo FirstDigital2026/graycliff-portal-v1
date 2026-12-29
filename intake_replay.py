@@ -134,7 +134,19 @@ def examine(token,message):
                 or not str(a.get('contentType') or '').lower().startswith('image/'))
     if total > LIMIT:
         return ['oversize']
-    attachments = graph.list_attachments(token,message['id'],inline_content=False) if metadata else []
+    attachments = []
+    if metadata:
+        if sum(int(a.get('size') or 0) for a in metadata) <= LIMIT:
+            # Fetch a bounded collection in one pass. Drop the same inline
+            # image bytes ignored by normal ingestion. Check all IDs before use.
+            attachments = graph.list_attachments(token,message['id'])
+            if sorted(str(a.get('id')) for a in attachments)!=sorted(str(a.get('id')) for a in metadata):
+                return ['provider']
+            for a in attachments:
+                if a.get('isInline') and str(a.get('contentType') or '').lower().startswith('image/'):
+                    a.pop('contentBytes',None)
+        else:
+            attachments = graph.list_attachments(token,message['id'],inline_content=False)
     attachments = intake.formats.enrich_push_parent(token,message,attachments)
     return verdict(message,attachments)
 
@@ -195,7 +207,9 @@ if __name__=='__main__':
         import resource
         os.nice(12)
         resource.setrlimit(resource.RLIMIT_CPU,(300,310))
-        resource.setrlimit(resource.RLIMIT_AS,(256*1024**2,256*1024**2))
+        # The isolated PDF worker sets its own 320 MiB cap. A lower inherited
+        # hard limit would prevent the worker from even starting its reader.
+        resource.setrlimit(resource.RLIMIT_AS,(256*1024**2,320*1024**2))
         run(config(os.environ[SETTING],datetime.now(timezone.utc)))
     except Exception:
         print('Replay stopped without changing live records.',flush=True)

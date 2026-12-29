@@ -19,6 +19,16 @@ class Replay(unittest.TestCase):
         self.enterContext(patch.object(rp.graph,'_request',side_effect=AssertionError('Unexpected network call')))
         self.enterContext(patch.object(rp.intake,'save_message',side_effect=AssertionError('Live save')))
 
+    def test_reader_never_raises_an_inherited_memory_limit(self):
+        from unittest.mock import Mock
+        from intake_pdf_text import apply_reader_limit
+        mb = 1024**2
+        for soft,hard,expected in [(-1,-1,320),(256,256,256),(256,320,256),(400,500,320)]:
+            resource = Mock(RLIM_INFINITY=-1, RLIMIT_AS=9)
+            resource.getrlimit.return_value = tuple(n*mb if n>0 else n for n in (soft,hard))
+            apply_reader_limit(resource)
+            resource.setrlimit.assert_called_once_with(9,(expected*mb,expected*mb))
+
     def test_boundaries(self):
         for edit in ({'expires':self.now.isoformat()},{'until':(self.now+timedelta(days=1)).isoformat()},
                      {'from':(self.now-timedelta(days=180)).isoformat()},{'keys':[]},{'keys':self.spec['keys']*2},
@@ -52,6 +62,18 @@ class Replay(unittest.TestCase):
             self.assertEqual(rp.examine('fake',self.m),['oversize'])
         with patch.object(rp.intake,'message_item',side_effect=ValueError('Address conflict at 50 Example Rd')):
             self.assertEqual(rp.verdict(self.m,[]),['conflict'])
+
+    def test_file_page_is_complete_and_inline_images_are_metadata_only(self):
+        data = [{'name':'map.pdf','id':'a','contentBytes':'data'},
+                {'name':'logo.png','isInline':True,'id':'b','contentType':'image/png','contentBytes':'data'}]
+        with patch.object(rp.graph,'list_attachment_metadata',return_value=data), \
+             patch.object(rp.graph,'list_attachments',side_effect=[data[:1],[dict(x) for x in data]]), \
+             patch.object(rp,'verdict',return_value=['tested']) as parser:
+            self.assertEqual(rp.examine('fake',self.m),['provider'])
+            self.assertEqual(rp.examine('fake',self.m),['tested'])
+        inputs=parser.call_args.args[1]
+        self.assertIn('contentBytes',inputs[0])
+        self.assertNotIn('contentBytes',inputs[1])
 
     def test_only_named_sources_once(self):
         out=io.StringIO()

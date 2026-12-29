@@ -75,11 +75,19 @@ def map_site_annotations(raw):
     return '\n\n'.join(labels)
 
 
+def apply_reader_limit(resource):
+    # Respect tighter process/container limits. Trying to raise an inherited
+    # hard limit raises ValueError and makes every input appear unreadable.
+    maximum = 320 * 1024 * 1024
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    bound = min(n for n in (maximum, hard, soft) if n != resource.RLIM_INFINITY)
+    resource.setrlimit(resource.RLIMIT_AS, (bound, bound))
+
+
 if __name__ == '__main__':
     if sys.platform == 'linux':
         import resource
-        maximum = 320 * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (maximum, maximum))
+        apply_reader_limit(resource)
     raw = sys.stdin.buffer.read()
     result = map_site_annotations(raw) if '--map-site-labels' in sys.argv else read_text(raw)
     sys.stdout.buffer.write(result.encode('utf-8'))
