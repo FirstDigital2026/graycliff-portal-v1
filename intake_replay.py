@@ -91,9 +91,9 @@ def category(exc):
     return 'review'
 
 
-def verdict(message, attachments):
+def verdict(message, attachments, boards=None):
     try:
-        result = simulate(message,attachments)
+        result = simulate(message,attachments,boards)
         if not result:
             return ['financial']
         out = []
@@ -132,7 +132,7 @@ def config(raw, now):
     return start,end,expiry,{k:i for i,k in enumerate(keys)},spec['run']
 
 
-def examine(token,message):
+def examine(token,message,boards=None):
     metadata = graph.list_attachment_metadata(token,message['id'])
     total = sum(int(a.get('size') or 0) for a in metadata if not a.get('isInline')
                 or not str(a.get('contentType') or '').lower().startswith('image/'))
@@ -153,7 +153,7 @@ def examine(token,message):
             attachments = graph.list_attachments(token,message['id'],inline_content=False)
     attachments = intake.formats.enrich_push_parent(token,message,attachments)
     from intake_site_recovery import hydrate
-    return verdict(message,hydrate(token,message,attachments))
+    return verdict(message,hydrate(token,message,attachments),boards)
 
 
 def run(selection):
@@ -167,6 +167,7 @@ def run(selection):
         '$select':'id,subject,receivedDateTime,body,bodyPreview,hasAttachments,internetMessageId,conversationId,from,sender,toRecipients,ccRecipients'})
     url = f'{graph.GRAPH_ROOT}/users/{mailbox}/messages?{query}'
     pending = []
+    threads = {}
     def flush():
         if pending:
             print('Replay '+run_id+' '+json.dumps(pending,separators=(',',':')),flush=True)
@@ -181,7 +182,15 @@ def run(selection):
                 continue
             index = wanted.pop(key)
             try:
-                result = examine(token,message)
+                # Reuse an in-memory board only for a selected cold-install
+                # conversation, so later instructions must update the same row.
+                boards = None
+                thread = message.get('conversationId')
+                if thread and intake.subject_key(message.get('subject',''))=='cold install':
+                    if thread not in threads:
+                        threads[thread]=SimulatedBoards()
+                    boards=threads[thread]
+                result = examine(token,message,boards)
             except Exception as exc:
                 result = [category(exc)]
             pending.append([index,result])

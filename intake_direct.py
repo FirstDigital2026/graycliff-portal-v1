@@ -1,0 +1,233 @@
+"""Catch new operational requests sent directly to the designated office mailbox.
+
+Read only scoped metadata first. No rewrites, flags, moves or outbound mail
+through that mailbox. Only a verified assignment can enter normal job intake.
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from email import policy
+from email.parser import BytesHeaderParser
+from urllib.parse import quote, urlencode
+
+import graph_import as graph
+import intake_assignment as assignments
+
+SETTING='GRAYCLIFF_DIRECT_INTAKE'
+_VERIFIED=object()
+_PRIVATE=re.compile(r'\b(?:invoice\w*|billing|payroll|rates?|rate card|proposal|quotation|estimate|'
+                    r'bids?|remittance|payments?|statement|insurance|employment|resume|benefits|confidential|'
+                    r'password|security code|banking|beneficiary|tax form|W-?9|1099|compensation)\b',re.I)
+_WORK=re.compile(r'\b(?:assign\w*|dispatch|outages?|NTP|work order|prism|PID|CRQ\d*|INC\d{6,}|'
+                 r'no light|low light|light push|push light|enclo\w*|maintenance|splice\w*|splicing|'
+                 r'cutover|down(?:ed)? (?:cable|fiber)|fiber cut|permanent repair|emergency|'
+                 r'please (?:send|handle|take care)|\d{7,10}\s+\d{1,6}\b|[0-9][A-Z]\d{2,4}E)\b',re.I)
+_REPLY=re.compile(r'^\s*(?:\[external\]\s*)*(?:re:|automatic reply:|out of office:|undeliverable:)',re.I)
+
+
+def _time(value):
+    stamp=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+    if not stamp.tzinfo:
+        raise ValueError('Missing time zone')
+    return stamp.astimezone(timezone.utc)
+
+
+def _addresses(m,field):
+    return {str((x.get('emailAddress') or {}).get('address') or '').strip().casefold()
+            for x in m.get(field) or []}
+
+
+def direct(m,owner):
+    targets=_addresses(m,'toRecipients') | _addresses(m,'ccRecipients')
+    return (not m.get('isDraft') and assignments.trusted(m) and owner in targets
+            and graph.mailbox().casefold() not in targets)
+
+
+def authorized(m):
+    return m.get('_direct_request') is _VERIFIED
+
+
+def candidate(m):
+    subject=str(m.get('subject') or '')
+    if _REPLY.match(subject) or _PRIVATE.search(subject):
+        return False
+    note=assignments.cover_note(m)
+    content=graph._plain_text(str((m.get('body') or {}).get('content') or ''))
+    # Standard legal footers accompany the coordinator's work packets.
+    content=re.sub(r'\bmay contain confidential and/or legally privileged\b','',content,flags=re.I)
+    content=re.sub(r'\bmay contain information that is confidential, privileged or otherwise\s+protected from disclosure\b','',content,flags=re.I)
+    content=re.sub(r'\bPID for billing\s*[-:#]\s*\d{7,12}\b','',content,flags=re.I)
+    if _PRIVATE.search(content):
+        return False
+    return bool(_WORK.search(subject+' '+note+' '+assignments.current(m)[1][:1200]))
+
+
+def _metadata(token,root,start,end):
+    stamp=lambda t:t.strftime('%Y-%m-%dT%H:%M:%SZ')
+    query=urlencode({'$filter':f'receivedDateTime ge {stamp(start)} and receivedDateTime lt {stamp(end)}',
+                     '$top':'75','$orderby':'receivedDateTime desc',
+                     '$select':'id,receivedDateTime,from,sender,isDraft,internetMessageId,toRecipients,ccRecipients'})
+    for page in graph.message_pages(token,root+'/messages?'+query):
+        yield from page
+
+
+def _get(token,root,m,raw=False):
+    query=urlencode({'$select':'id,subject,body,receivedDateTime,from,sender,internetMessageId,conversationId,'
+                               'toRecipients,ccRecipients,isDraft,hasAttachments'})
+    return graph._request('GET',root+'/messages/'+quote(m['id'],safe='')+('/$value' if raw else '?'+query),token=token)
+
+
+def _packet(token,root,message):
+    import operations_intake as op
+    raw=_get(token,root,message,True)
+    if not isinstance(raw,bytes) or not raw or len(raw)>24*1024*1024:
+        raise ValueError('Direct source unavailable or too large.')
+    headers=BytesHeaderParser(policy=policy.default).parsebytes(raw)
+    for header,field in (('To','toRecipients'),('Cc','ccRecipients')):
+        values=headers.get_all(header,[])
+        if len(values)>1 or {a.addr_spec.casefold() for v in values for a in v.addresses}!=_addresses(message,field):
+            raise ValueError('Direct routing could not be verified.')
+    if (len(headers.get_all('Message-ID',[]))!=1 or len(headers.get_all('Auto-Submitted',[]))>1
+            or str(headers.get('Message-ID','')).strip()!=message['internetMessageId']
+            or str(headers.get('Auto-Submitted','no')).casefold()!='no'
+            or len(headers.get_all('From',[]))!=1 or len(headers['From'].addresses)!=1
+            or headers['From'].addresses[0].addr_spec.casefold()!=message['from']['emailAddress']['address'].casefold()):
+        raise ValueError('Original source was not confirmed.')
+    files=[]
+    for name,mime,data in op.source_attachments(raw):
+        if _PRIVATE.search(name):
+            raise ValueError('Mixed assignment and private file.')
+        files.append({'@odata.type':'#microsoft.graph.fileAttachment','name':name,'size':len(data),
+                      'isInline':mime.startswith('image/') and op.signature_graphic(name,mime,data),
+                      'contentType':mime,'contentBytes':base64.b64encode(data).decode('ascii')})
+    if message.get('hasAttachments') and not files:
+        raise ValueError('Unconfirmed source attachments.')
+    return dict(message,_direct_request=_VERIFIED,_direct_original=True,_original_mime=raw),files
+
+
+def _process(store,db,token,sid,root,m,key,stats,withdrawn):
+    import operations_intake as op
+    from intake_monitor import report
+    import billing_closeout,billing_recaps,kinetic_finance
+    if re.search(r'\b(?:you (?:already )?(?:done|did|finished|completed)|'
+                 r'(?:was|is|were|already) (?:done|completed|finished)|did (?:the )?job for)\b',
+                 ' '.join([assignments.cover_note(m),assignments.current(m)[1][:500]]),re.I):
+        raise ValueError('Check previous work before processing a retrospective packet.')
+    m,files=_packet(token,root,m)
+    if any(module.candidate(m,files) for module in (billing_closeout,billing_recaps,kinetic_finance)):
+        return False
+    m['_withdrawn']=withdrawn
+    item=op.message_item(store,m,files)
+    if (item.get('_packets') or item.get('_format_fallback') or not item.get('address')
+            or item.get('market') not in op.AREA or not any(item.get(k) for k in
+            ('_verified_work_order','verified_work_package','_body_dispatch','_ntp_confirmed',
+             '_scheduled_cutover','_verified_pid_light_dispatch','incident_id','crq_id'))):
+        raise ValueError('Unconfirmed direct assignment.')
+    if op.thread_match(store,m) or op.locate(store,item):
+        raise ValueError('Check the existing job before attaching directly addressed correspondence.')
+    item['_packet_target']=None  # a new row only, rechecked under the job lock
+    with op.message_guard(key):
+        # The shared mailbox and this reader are serialized by the intake owner.
+        # Reserve the exact original before saving. Never retry an uncertain write.
+        with db() as c:
+            c.execute('CREATE TABLE IF NOT EXISTS operations_mail (message_key TEXT PRIMARY KEY,job_key TEXT,state TEXT)')
+            if c.execute('SELECT 1 FROM operations_mail WHERE message_key=?',(key,)).fetchone():
+                raise ValueError('Previous source claim needs confirmation.')
+        if not op.record_intake_state(store,sid,key,stats,State='Received',Subject=m['subject'],
+                                      Detail='Direct job source verified.',**{'Received At':m['receivedDateTime']}):
+            raise ValueError('Receipt unavailable.')
+        job=op.save_message(store,token,m,item,files,key,stats,db=db)
+        with db() as c:
+            c.execute('INSERT OR REPLACE INTO operations_mail VALUES (?,?,?)',(key,job,'Imported'))
+        detail='Direct assignment and original retained.'
+        if item.get('_pending_order') or item.get('_suppress_dispatch'):
+            detail+=' Office tracking only. No acceptance or dispatch.'
+        else:
+            if stats.get('acknowledgment'):
+                detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
+            phone=op.notify_import_assignment(store,job,item.get('_alert_source') or key,db)
+            if phone and str(phone.get('state','')).upper() not in ('ACCEPTED','SUPERSEDED','SENT','VERIFIED_SENT'):
+                item['_office_action']='Confirm technician notification now.'
+        issue=item.get('_office_action') or item.get('_source_followup')
+        if issue:
+            detail+=' Office action: '+issue
+            report(db,token,stats,'action:'+key,m.get('subject'),issue,job)
+        if not op.record_intake_state(store,sid,key,stats,State='Imported',Detail=detail,**{'Job Key':job}):
+            raise ValueError('Confirmation unavailable.')
+        return True
+
+
+def check_direct(store,db,token,sid,stats,withdrawn,*,at=None):
+    raw=os.getenv(SETTING,'').strip()
+    if not raw:
+        return
+    from intake_monitor import report
+    import operations_intake as op
+    now=at or datetime.now(timezone.utc)
+    try:
+        config=json.loads(raw)
+        owner=config['mailbox'].strip().casefold()
+        if not re.fullmatch(r'[\w.+-]+@firstdigitalsc\.com',owner) or owner==graph.mailbox().casefold():
+            raise ValueError('Invalid office intake mailbox.')
+        root=graph.GRAPH_ROOT+'/users/'+quote(owner,safe='')
+        activation=_time(config['after'])
+        # A two-minute overlap lets the primary inbox or a simultaneous CC win.
+        start=max(now-timedelta(hours=24),activation)
+        end=now-timedelta(minutes=2)
+        if start>=end:
+            return
+        ledger=store.get_sheet(sid,force=True)
+        known={str(op.vals(ledger,r).get('Message Key')) for r in ledger.get('rows',[])}
+        with db() as c:
+            c.execute('CREATE TABLE IF NOT EXISTS direct_checked (key TEXT PRIMARY KEY,stamp REAL)')
+            c.execute('DELETE FROM direct_checked WHERE stamp<?',((now-timedelta(days=2)).timestamp(),))
+            known.update(r[0] for r in c.execute('SELECT key FROM direct_checked'))
+        stats['directChecked']=0
+        for info in _metadata(token,root,start,end):
+            try:
+                if not direct(info,owner):
+                    continue
+                stats['directChecked']+=1
+                mid=info.get('internetMessageId')
+                if not mid or not info.get('id'):
+                    raise ValueError('Missing direct mail identity.')
+                key=hashlib.sha256(mid.encode()).hexdigest()
+            except (ValueError,TypeError,AttributeError,KeyError):
+                stats['directMetadataErrors']=stats.get('directMetadataErrors',0)+1
+                if stats['directMetadataErrors']==1:
+                    report(db,token,stats,'direct-metadata:'+now.date().isoformat(),'Check direct job intake',
+                           'An item in the office mailbox could not be identified. The remaining messages were checked separately.')
+                continue
+            if key in known:
+                continue
+            known.add(key)
+            try:
+                m=_get(token,root,info)
+                if (not direct(m,owner) or m.get('internetMessageId')!=mid
+                        or not start<=_time(m.get('receivedDateTime'))<end):
+                    raise ValueError('Source changed.')
+                if not candidate(m):
+                    pass
+                elif not op.recent_source(m['receivedDateTime'],now):
+                    raise ValueError('A delayed request needs confirmation before dispatch.')
+                elif _process(store,db,token,sid,root,m,key,stats,withdrawn):
+                    stats['directImported']=stats.get('directImported',0)+1
+            except Exception:
+                stats['directAlerts']=stats.get('directAlerts',0)+1
+                report(db,token,stats,'direct:'+key,'Check a directly addressed Graycliff request',
+                       'A possible assignment arrived at '+str(info.get('receivedDateTime',''))+
+                       ' in the office mailbox. Confirm the original and any existing job with the owner before dispatch.')
+            finally:
+                stats.pop('_saved_job_key',None)
+                stats.pop('acknowledgment',None)
+            with db() as c:
+                c.execute('INSERT OR IGNORE INTO direct_checked VALUES (?,?)',(key,now.timestamp()))
+    except Exception as exc:
+        stats['directCheckErrors']=1
+        print('Office source check deferred:',type(exc).__name__,getattr(exc.__cause__,'code',0),flush=True)
+        # The shared mailbox remains operational even during an owner access failure.
+        report(db,token,stats,'direct-check:'+now.date().isoformat(),'Check direct job intake',
+               'The secondary office mailbox could not be checked. The shared inbox is still processed.')

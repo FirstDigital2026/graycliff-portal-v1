@@ -153,12 +153,58 @@ def recovery_selection(raw):
     return sender, jobs, expires
 
 
-def receipt_in_sent(token, jobkey):
-    event = 'receipt-'+hashlib.sha256(jobkey.encode()).hexdigest()
-    mid = '<fdgc-'+event+'@firstdigitalsc.com>'
+class ReceiptMismatch(ValueError):
+    """A copy exists but it does not prove the intended delivery."""
+
+
+def receipt_id(jobkey):
+    return '<fdgc-receipt-'+hashlib.sha256(jobkey.encode()).hexdigest()+'@firstdigitalsc.com>'
+
+
+def _check_destination(hit, jobkey, expected):
+    # Outlook can reorder recipients or recase an address. No additional,
+    # duplicated or missing recipient should count as the approved envelope.
+    def addresses(items):
+        if not isinstance(items,list) or not all(isinstance(x,str) and x.strip() for x in items):
+            raise ValueError
+        result=sorted(s.strip().casefold() for s in items)
+        if len(result)!=len(set(result)):
+            raise ValueError
+        return result
+    try:
+        draft=json.loads(expected) if isinstance(expected,str) else expected
+        if not draft or draft['jobKey']!=jobkey or not draft['to']:
+            raise ValueError
+        for name in ('to','cc','bcc'):
+            actual=[item['emailAddress']['address'] for item in hit[name+'Recipients']]
+            if addresses(actual)!=addresses(draft[name] if name!='bcc' else []):
+                raise ValueError
+        if ' '.join(hit['subject'].split())!=' '.join(draft['subject'].split()):
+            raise ValueError
+        headers=hit['internetMessageHeaders']
+        if not isinstance(headers,list) or not headers:
+            raise ValueError
+        def field(name):
+            return [h['value'].strip() for h in headers if h['name'].casefold()==name]
+        # Separate packets deliberately get their own conversations. Ordinary
+        # acknowledgments must reply to this precise parent, not a similar subject.
+        parent=draft['parent']
+        if (field('in-reply-to')!=([parent] if parent else [])
+                or (not parent and field('references'))):
+            raise ValueError
+    except (ValueError,KeyError,TypeError,AttributeError) as exc:
+        raise ReceiptMismatch('A sent copy exists, but its recipients, subject or reply thread could not be confirmed. Check the saved draft and Sent Items. Do not resend automatically.') from exc
+
+
+_PRESENCE_ONLY=object()
+
+
+def receipt_in_sent(token, jobkey, *, expected=_PRESENCE_ONLY):
+    """A presence check can block a duplicate. Verification requires a draft."""
+    mid = receipt_id(jobkey)
     query = urllib.parse.urlencode({
         '$filter':"internetMessageId eq '"+mid+"'",
-        '$select':'internetMessageId,isDraft',
+        '$select':'internetMessageId,isDraft,subject,toRecipients,ccRecipients,bccRecipients,internetMessageHeaders',
         '$top':'2',
     })
     result = graph._request('GET', graph.GRAPH_ROOT+'/users/'+urllib.parse.quote(mail.SENDER,safe='')+
@@ -169,19 +215,28 @@ def receipt_in_sent(token, jobkey):
     if (len(hits)>1 or result.get('@odata.nextLink') or any(not isinstance(hit,dict)
             or hit.get('internetMessageId')!=mid or hit.get('isDraft') for hit in hits)):
         raise ValueError('Sent Items lookup returned an unexpected result.')
+    if hits and expected is not _PRESENCE_ONLY:
+        _check_destination(hits[0],jobkey,expected)
     return bool(hits)
 
 
-_SENT_DETAIL = 'The exact acknowledgment is present in Outlook Sent Items.'
+_SENT_DETAIL = 'The acknowledgment, recipients and reply thread match the saved draft in Outlook Sent Items.'
 
 
 def _verify_sent(db,token,row):
-    if not receipt_in_sent(token,row['job_key']):
-        return False
+    try:
+        if not receipt_in_sent(token,row['job_key'],expected=row['draft']):
+            return False
+    except ReceiptMismatch as exc:
+        with db() as connection:
+            connection.execute("""UPDATE intake_receipts SET state='CHECK_SENT',detail=?
+                WHERE job_key=? AND message_key=? AND state=? AND draft IS ?""",
+                (str(exc),row['job_key'],row['message_key'],row['state'],row['draft']))
+        raise
     with db() as connection:
         return connection.execute("""UPDATE intake_receipts SET state='VERIFIED_SENT',detail=?
-            WHERE job_key=? AND message_key=?""",
-            (_SENT_DETAIL,row['job_key'],row['message_key'])).rowcount==1
+            WHERE job_key=? AND message_key=? AND state=? AND draft IS ?""",
+            (_SENT_DETAIL,row['job_key'],row['message_key'],row['state'],row['draft'])).rowcount==1
 
 
 def recover_waiting(store,db,token,jobkey,key):
@@ -197,6 +252,8 @@ def recover_waiting(store,db,token,jobkey,key):
     try:
         if _verify_sent(db,token,row):
             return 'VERIFIED_SENT'
+    except ReceiptMismatch:
+        return 'CHECK_SENT'
     except Exception:
         # Do not block the completed job save or send if lookup is unavailable.
         return 'WAITING_SOURCE'
@@ -215,7 +272,7 @@ def reconcile_recent(db,token,*,limit=10):
         c.execute("""CREATE TABLE IF NOT EXISTS intake_receipt_checks
                   (job_key TEXT PRIMARY KEY, checked_at TEXT NOT NULL, checked_state TEXT NOT NULL, detail TEXT NOT NULL)""")
         c.execute('DELETE FROM intake_receipt_checks WHERE checked_at<?',(window[0],))
-        rows=c.execute("""SELECT r.job_key,r.message_key,r.state,r.detail,r.created_at
+        rows=c.execute("""SELECT r.job_key,r.message_key,r.state,r.detail,r.created_at,r.draft
             FROM intake_receipts r LEFT JOIN intake_receipt_checks v
               ON r.job_key=v.job_key AND r.state=v.checked_state
             WHERE r.created_at BETWEEN ? AND ? AND r.state IN ('ACCEPTED','DISPATCHING','UNCERTAIN')
@@ -227,6 +284,8 @@ def reconcile_recent(db,token,*,limit=10):
             if _verify_sent(db,token,row):
                 continue
             detail='No exact acknowledgment found in Sent Items. Verify before taking further action.'
+        except ReceiptMismatch as exc:
+            detail=str(exc)
         except Exception:
             detail='Sent Items could not be checked. Delivery remains unconfirmed.'
         with db() as c:
@@ -257,8 +316,11 @@ def office_status(store, db, jobkey, action='status'):
     if action == 'status' or state == 'VERIFIED_SENT':
         return {'state':state,'detail':detail,'canRetry':can_retry}
     token = graph.access_token()
-    if _verify_sent(db,token,row):
-        return {'state':'VERIFIED_SENT','detail':_SENT_DETAIL,'canRetry':False}
+    try:
+        if _verify_sent(db,token,row):
+            return {'state':'VERIFIED_SENT','detail':_SENT_DETAIL,'canRetry':False}
+    except ReceiptMismatch as exc:
+        return {'state':'CHECK_SENT','detail':str(exc),'canRetry':False}
     if action == 'reconcile':
         return {'state':state,'detail':detail+' No exact acknowledgment was found in Sent Items.','canRetry':can_retry}
     if action!='retry' or not can_retry:

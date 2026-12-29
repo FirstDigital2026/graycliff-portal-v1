@@ -1,5 +1,6 @@
 """Synthetic interruption, MIME, reservation and Sent Items checks. No real mail."""
 import hashlib
+import json
 import sqlite3
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -81,8 +82,9 @@ class ReceiptRecovery(unittest.TestCase):
         self.retain()
         self.t.send.side_effect=[TimeoutError(),{'value':[{'internetMessageId':sent_id(self.job)}]}]
         self.assertEqual(self.resume(),'WAITING_SOURCE')
-        self.assertEqual(self.resume(),'VERIFIED_SENT')
-        self.assertEqual(self.resume(),'VERIFIED_SENT')
+        # A sent id with no saved draft prevents retry but cannot prove routing.
+        self.assertEqual(self.resume(),'CHECK_SENT')
+        self.assertEqual(self.resume(),'CHECK_SENT')
         self.assertEqual(self.methods(),['GET','GET'])
 
     def resume(self):
@@ -156,7 +158,12 @@ class RecentChecks(unittest.TestCase):
 
     def test_exact_sent_copy_only(self):
         job=self.add(1)
-        self.graph.return_value={'value':[{'internetMessageId':sent_id(job),'isDraft':False}]}
+        route={'to':['test@example.invalid'],'cc':[],'messageId':'<source@example.invalid>','subject':'Check'}
+        draft=receipt.draft(job,'Example',route)
+        self.conn.execute('UPDATE intake_receipts SET draft=?',(json.dumps(draft),))
+        self.graph.return_value={'value':[{'internetMessageId':sent_id(job),'isDraft':False,
+            'toRecipients':[{'emailAddress':{'address':route['to'][0]}}],'ccRecipients':[],'bccRecipients':[],
+            'subject':draft['subject'],'internetMessageHeaders':[{'name':'In-Reply-To','value':route['messageId']}]}]}
         self.assertEqual(receipt.reconcile_recent(self.db,'fake'),[])
         self.assertEqual(receipt.office_status(None,self.db,job)['state'],'VERIFIED_SENT')
         self.assertEqual(self.graph.call_args.args[0],'GET')
