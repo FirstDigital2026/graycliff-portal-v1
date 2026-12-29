@@ -85,7 +85,7 @@ def assign_on_call(store, market, values, *, at=None):
 
 
 def coverage_alerts(store, *, at=None, lookahead_hours=24):
-    """Report uncovered boundaries once per condition, without polling or sending mail."""
+    """Check scheduled shifts for errors. Neither market requires continuous coverage."""
     try:
         now = _eastern(at)
         upper = (now.astimezone(timezone.utc)+timedelta(hours=lookahead_hours)).astimezone(now.tzinfo)
@@ -101,13 +101,14 @@ def coverage_alerts(store, *, at=None, lookahead_hours=24):
         if error:
             alerts.append((f'rotation-{market}-dates',f'Check {market} for {error}.'))
             continue
-        # Check exact handoffs, including brief gaps between two valid shifts.
+        # Check every boundary for overlapping or invalid shifts. An empty
+        # interval is normal. An actual unassigned outage has its own alert.
         bounds = {t for w in windows for t in w[:2]}
         prior = max((t for t in bounds if t<=now),default=None)
         previous = ''
         for boundary in [now]+sorted(t for t in bounds if now<t<=upper):
             problem,_ = _current(windows,boundary)
-            if problem!=previous and problem not in ('',_OFF):
+            if problem!=previous and problem not in ('',_OFF,_GAP):
                 start = prior if boundary==now else boundary
                 stamp = start.isoformat(timespec='minutes') if start else 'open'
                 when = 'now' if boundary==now else boundary.strftime('from %b %d at %H:%M Eastern')

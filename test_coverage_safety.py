@@ -64,22 +64,32 @@ class Coverage(TestCase):
     def test_planned_off_call_is_not_missing(self):
         off=shift('Columbia',end='2027-02-01',**{'Not On Call':'Yes','Email':'','Technician':'Not on call'})
         store=roster(off,shift())
-        future=coverage.coverage_alerts(store,at=NOW)
-        self.assertEqual(len(future),1)
-        self.assertIn('Florence',future[0][1])
-        self.assertIn('00:00',future[0][1])
-        after=coverage.coverage_alerts(store,at=NOW+timedelta(hours=12))
-        self.assertEqual(after[0][0],future[0][0])
+        for instant in (NOW,NOW+timedelta(hours=12)):
+            self.assertEqual(coverage.coverage_alerts(store,at=instant,lookahead_hours=72),[])
         self.assertIn('Not On Call',coverage.assign_on_call(store,'Columbia',{},at=NOW))
         self.assertIn('overlapping',coverage.assign_on_call(roster(off,shift('Columbia')),'Columbia',{},at=NOW))
 
-    def test_gap_and_overlap_for_different_boards(self):
+    def test_no_continuous_coverage_is_required(self):
+        switch=datetime(2027,1,1,5,tzinfo=timezone.utc)
+        for store in (roster(),roster(shift()),roster(shift(start='2027-01-02',end='2027-01-05'))):
+            for instant in (NOW,switch,switch+timedelta(hours=12)):
+                self.assertEqual(coverage.coverage_alerts(store,at=instant,lookahead_hours=72),[])
+        values={'Task Name':'Test outage'}
+        self.assertIn('no on-call shift',coverage.assign_on_call(roster(shift()),'Florence',values,at=switch))
+        self.assertEqual(values,{'Task Name':'Test outage'})
+
+    def test_invalid_shifts_still_reported(self):
+        for row,reason in ((shift(Email=''),'incomplete'),(shift(end='bad'),'invalid rotation')):
+            alerts=coverage.coverage_alerts(roster(row),at=NOW)
+            self.assertEqual(len(alerts),1)
+            self.assertIn(reason,alerts[0][1])
+
+    def test_gap_is_quiet_but_overlapping_shifts_still_warn(self):
         store=roster(shift(),shift('Columbia'),
                      shift(start='2027-01-01T00:01',end='2027-01-15'),
                      shift('Columbia',start='2026-12-31T23:59',end='2027-01-12'))
         pending=coverage.coverage_alerts(store,at=NOW)
-        self.assertEqual(len(pending),2)
-        self.assertTrue(any('Florence' in s and 'no on-call' in s for _,s in pending))
+        self.assertEqual(len(pending),1)
         self.assertTrue(any('Columbia' in s and 'overlapping' in s for _,s in pending))
         self.assertEqual(coverage.coverage_alerts(store,at=NOW,lookahead_hours=1),[])
 
