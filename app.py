@@ -1224,6 +1224,18 @@ def start_scheduler() -> None:
 
     minutes = max(int(os.getenv("TECH_SYNC_MINUTES", "15")), 5)
     scheduler = BackgroundScheduler(daemon=True, executors={"default": ThreadPoolExecutor(1)}, job_defaults={"misfire_grace_time": 900})
+    # Check new work before the slower document and synchronization passes.
+    # Keep the same single executor and one-minute polling interval.
+    from datetime import datetime, timedelta, timezone
+    scheduler.add_job(
+        background_job(import_graycliff_mailbox, store),
+        "interval",
+        minutes=1,
+        next_run_time=datetime.now(timezone.utc)+timedelta(seconds=5),
+        id="graycliff_mailbox_import",
+        max_instances=1,
+        coalesce=True,
+    )
     scheduler.add_job(
         background_job(expand_existing_job_zips, store),
         'interval', minutes=1, id='graycliff_job_zip_files',
@@ -1254,14 +1266,6 @@ def start_scheduler() -> None:
         coalesce=True,
     )
     scheduler.add_job(
-        background_job(import_graycliff_mailbox, store),
-        "interval",
-        minutes=1,
-        id="graycliff_mailbox_import",
-        max_instances=1,
-        coalesce=True,
-    )
-    scheduler.add_job(
         background_job(process_graycliff_status_updates, store),
         'interval', seconds=30, id='graycliff_status_email_backup',
         max_instances=1, coalesce=True,
@@ -1271,6 +1275,7 @@ def start_scheduler() -> None:
 
 init_db()
 start_scheduler()
+
 
 if os.getenv('GRAYCLIFF_INTAKE_REPLAY', '').strip():
     def run_selected_diagnostic():
@@ -1285,50 +1290,6 @@ if os.getenv('GRAYCLIFF_INTAKE_REPLAY', '').strip():
         except Exception:
             print('Replay disabled: invalid selection or unavailable process.',flush=True)
     run_selected_diagnostic()
-
-
-
-def verify_selected_documents():
-    """One-time, expiring policy repair for a single explicitly identified held job."""
-    import json
-    from datetime import timezone, timedelta
-    from mail_automation import OWNER_SERVICE
-    import field_documents
-    import operations_intake as intake
-    if os.getenv('RENDER_SERVICE_ID')!=OWNER_SERVICE:
-        return
-    try:
-        spec=json.loads(os.environ['GRAYCLIFF_DOCUMENT_REFRESH'])
-        expiry=datetime.fromisoformat(spec['expires'].replace('Z','+00:00'))
-        stamp=datetime.now(timezone.utc)
-        sid,rid=spec['sheet'],spec['row']
-        if not stamp<expiry<=stamp+timedelta(minutes=30) or sid not in intake.AREA.values():
-            return
-        def check():
-            sheet=store.get_sheet(sid,force=True)
-            row=next(r for r in sheet['rows'] if r['id']==rid)
-            v=intake.vals(sheet,row)
-            if not (spec['pid'] and v.get('Portal Project ID')==spec['pid'] and
-                    v.get('Task Name')==spec['title'] and v.get('Status')=='On hold'
-                    and not v.get('Assigned Technician') and not v.get('Portal Claimed By')
-                    and not v.get('Date Completed') and not v.get('Done')):
-                raise ValueError()
-            return v
-        check()
-        result=field_documents.refresh_job_documents(store,sid,rid,expected_title=spec['title'],allow_held=True)
-        policy=field_documents.read_policy(check())
-        if result['files']!=sum(k.isdecimal() for k in policy) or policy.get('_version')!=field_documents.POLICY_VERSION:
-            raise ValueError()
-        print('Document verification complete',*[result[k] for k in ('files','parts','officeOnly','pending')],flush=True)
-    except Exception as exc:
-        import traceback
-        print('Document verification stopped',type(exc).__name__,
-              [f.lineno for f in traceback.extract_tb(exc.__traceback__) if f.filename.endswith(('app.py','field_documents.py','smartsheet_api.py'))],
-              getattr(exc.__cause__,'code',0),flush=True)
-
-
-if os.getenv('GRAYCLIFF_DOCUMENT_REFRESH','').strip():
-    threading.Thread(target=verify_selected_documents,daemon=True).start()
 
 
 @app.route("/healthz")

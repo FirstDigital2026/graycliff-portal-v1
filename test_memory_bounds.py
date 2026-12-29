@@ -59,6 +59,11 @@ class MemoryBoundsTests(unittest.TestCase):
         self.assertCountEqual([fn.__wrapped__ for fn,_ in sched.jobs], [space[name] for name in funcs])
         jobs={options['id']:(fn.__wrapped__,options) for fn,options in sched.jobs}
         self.assertEqual(len(jobs),len(funcs))
+        self.assertEqual(sched.jobs[0][1]['id'],'graycliff_mailbox_import')
+        from datetime import datetime, timezone
+        delta=jobs['graycliff_mailbox_import'][1]['next_run_time']-datetime.now(timezone.utc)
+        self.assertLessEqual(delta.total_seconds(),5)
+        self.assertGreater(delta.total_seconds(),0)
         for job_id,callback,interval,value in [
                 ('graycliff_mailbox_import','import_graycliff_mailbox','minutes',1),
                 ('graycliff_job_zip_files','expand_existing_job_zips','minutes',1),

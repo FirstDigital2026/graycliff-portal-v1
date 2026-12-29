@@ -2173,8 +2173,10 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     else:
         from intake_changes import validate_new
         validate_new(message, item)
-        from intake_changes import check_window
-        check_window(message, item)
+        from intake_changes import check_window, needs_window
+        waiting_for_window=needs_window(message,item)
+        if not waiting_for_window:
+            check_window(message, item)
         assignments.validate_new_light_forward(message, item)
         if not pending and assignments.trusted(message) and '_review_target' not in item:
             instruction = assignments.cover_note(message)
@@ -2199,6 +2201,12 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             raise ValueError(LIGHT_RESOLUTION_HOLD)
         sid = AREA[market]
         row,old = None,{}
+        if waiting_for_window:
+            pending=True
+            item.update(_pending_order=True,_suppress_dispatch=True,
+                        _pending_reason='A maintenance window has been requested but is not confirmed.',
+                        _waiting_for='Obtain the approved CRQ and work window before dispatch.',
+                        _office_action='CRQ job saved on hold. Confirm the work window before scheduling a crew.')
     authority = {kind:value for kind,value in (item.get('printed_identifiers') or {}).items() if kind in ('pid','wo','crq_id')}
     if pending and not row:
         required = {'Status','Portal Hold Reason','Portal Hold Waiting'}

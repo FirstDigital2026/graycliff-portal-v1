@@ -80,6 +80,27 @@ class ExistingZipTests(unittest.TestCase):
         self.assertEqual((result['processed'], result['added']), (0, 0))
         self.assertEqual(self.store.downloads, 1)
         self.assertEqual(self.store.attachment_lists, 1)
+    def test_no_archive_writes_on_missing_titles_or_holds(self):
+        for state in ('On hold','Held','Withdrawn','Removed'):
+            self.store.status=state
+            self.assertEqual(worker.run(self.store,self.db)['archives'],0)
+        self.store.status='Available'
+        sheet=self.store.get_sheet(99)
+        sheet['columns'].append({'id':3,'title':'Task Name'})
+        with patch.object(self.store,'get_sheet',return_value=sheet):
+            self.assertEqual(worker.run(self.store,self.db)['archives'],0)
+        self.assertEqual(self.store.downloads,0)
+
+    def test_zip_after_page_one_is_seen_without_duplicate_expansion(self):
+        sheet=self.store.get_sheet(99)
+        page=[dict(id=1000+i,name=str(i)+'.pdf') for i in range(100)]
+        sheet['rows'][0]['attachments']=page
+        self.store.files.update({f['id']:f for f in page})
+        with patch.object(self.store,'get_sheet',return_value=sheet):
+            self.assertEqual(worker.run(self.store,self.db)['added'],2)
+            self.assertEqual(worker.run(self.store,self.db)['processed'],0)
+        self.assertEqual(self.store.downloads,1)
+
     def test_removed_member_is_restored_automatically(self):
         worker.run(self.store, self.db)
         del self.store.files[2]

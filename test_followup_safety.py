@@ -21,6 +21,10 @@ class Safety(unittest.TestCase):
                      'Portal Email Updated At':'2026-12-20T13:00:00Z','Due Date':'2027-01-15',
                      'Notes':'Email intake: Synthetic scope'}
         self.board=replay.SimulatedBoards()
+        columns=self.board.boards[self.sid]['columns']
+        for field in ['Manager notes','Portal Project Note','Portal Last Field Update','Portal Field Audit','Physical Address']:
+            if field not in {c['title'] for c in columns}:
+                columns.append({'id':len(columns)+1,'title':field})
         self.enterContext(patch.object(op,'assign_on_call',return_value='Synthetic on-call action'))
 
     def seed(self,**more):
@@ -41,6 +45,36 @@ class Safety(unittest.TestCase):
             self.only(message)
         self.assertEqual(before,self.board.boards)
         op.assign_on_call.assert_not_called()
+
+    def test_confirmed_orders_awaiting_a_window_get_one_undated_hold(self):
+        for i,note in enumerate(('This is ready for splicing. When do you want to set the CRQ for?',
+                                 'This site will need a CRQ to be scheduled. Please let us know in advance.')):
+            self.board=replay.SimulatedBoards()
+            subject='7999901 42 Synthetic Rd Florence SC'
+            msg=self.message(note,subject)
+            item=dict(type='CRQ',subject=subject,body=note,pid='7999901',wo='9988776' if i==0 else '',
+                      address='42 Synthetic Rd',city='Florence',market='Florence',ntp_due='2027-01-10' if i==0 else '',
+                      crq_id='',incident_id='',planned_date='',work_shift='',email_deadline={})
+            state=dict(created=0,updated=0)
+            market,sid,row,kind,closed=op.save_job_row(self.board,msg,item,'source',state,None)
+            v=op.vals(self.board.get_sheet(sid),row)
+            self.assertEqual((kind,v['Status'],state['created']),('CRQ','On hold',1))
+            self.assertTrue(item['_pending_order'] and item['_suppress_dispatch'] and item['_office_action'])
+            self.assertTrue(v['Portal Hold Reason'] and v['Portal Hold Waiting'])
+            self.assertFalse(any(v.get(k) for k in ('Portal Planned Date','Due Date','Portal NTP Due Date',
+                                                    'Portal Work Shift','Assigned Technician','Portal Claimed By')))
+            self.assertEqual(len(self.board.get_sheet(sid)['rows']),1)
+            op.assign_on_call.assert_not_called()
+
+    def test_window_question_requires_a_confirmed_new_site(self):
+        item=dict(type='CRQ',market='Florence',city='Florence',pid='7999901',address='42 Synthetic Rd',wo='9966554')
+        note='When do you want to schedule a cutover?'
+        for msg,extra in [(self.message(note),{}),(self.message(note,'New order'),{'pid':''}),
+                          (self.message(note,'New order'),{'city':''}),
+                          (self.message(note,'New order'),{'planned_date':'2027-02-02'}),
+                          (self.message(note,'New order'),{'wo':''}),
+                          (self.message('Do not schedule a cutover. '+note,'New order'),{})]:
+            self.assertFalse(changes.needs_window(msg,{**item,**extra}))
 
     def test_cancellations_are_not_assignments_or_correspondence(self):
         for prior in [False,True]:
@@ -102,6 +136,11 @@ class Safety(unittest.TestCase):
             (go+'\nThanks\nCorrection: This work is on hold.',{}),
             ('<div>'+go+'</div><div>Thanks</div><div>Do not dispatch.</div>',{}),
             (go,{'Notes':'Office: Do not dispatch.'}),
+            (go,{'Manager notes':'Permit is still pending.'}),
+            (go,{'Portal Project Note':'Build not complete.'}),
+            (go,{'Portal Last Field Update':'2026-12-21T22:00:00Z'}),
+            (go,{'Portal Field Audit':'Technician already working.'}),
+            (go,{'Physical Address':'44 Synthetic Road'}),
             (go,{'Portal Hold Reason':'Funding authorization outstanding'}),
             (go,{'Due Date':'2027-01-16'}),
         ]:
