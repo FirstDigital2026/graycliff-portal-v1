@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import intake_alerts as alerts
+from intake_coverage import coverage_alerts
 import intake_monitor as watch
 import operations_intake as op
 import test_delivery_resilience as delivery
@@ -191,6 +192,24 @@ class Monitor(unittest.TestCase):
         self.conn.execute('DELETE FROM intake_receipts')
         self.run_pass(self.entry)
         self.assertFalse(self.messages)
+
+    def test_empty_roster_resolves_old_warning_and_real_outage_alerts_once(self):
+        from test_coverage_safety import roster
+        empty=roster()
+        self.gaps.side_effect=lambda store,**kwargs:coverage_alerts(empty,**kwargs)
+        watch._conditions(self.db,'rotation',{'old-gap':('Rotation','No shift','')})
+        self.assertEqual(self.run_pass()['rotationWarnings'],0)
+        self.assertFalse(self.messages)
+        self.assertEqual(self.conn.execute("SELECT active FROM intake_conditions WHERE name='rotation/old-gap'").fetchone()[0],0)
+        self.sheets[op.AREA['Florence']]=sheet({'Task Name':'Test outage','Portal Job Type':'Outage'})
+        for _ in range(3):
+            stats=self.run_pass()
+            self.assertEqual(stats['rotationWarnings'],0)
+            self.assertEqual(stats['unassignedOutages'],1)
+        self.assertEqual(len(self.messages),1)
+        self.assertIn('Outage assignment is missing',self.messages[0].get_content())
+        self.assertEqual(str(self.messages[0]['To']),alerts.RECIPIENT)
+        self.assertFalse(self.messages[0]['Cc'] or self.messages[0]['Bcc'])
 
     def test_gaps_pending_unassigned_and_closed(self):
         self.gaps.return_value=[('coverage','Verify rotation.')]
