@@ -24,7 +24,7 @@ def _check_time(expires):
 def _config(raw):
     _require(isinstance(raw,str) and len(raw)<=1000,'Invalid relocation selection.')
     value=json.loads(raw)
-    _require(isinstance(value,dict) and set(value) in ({'expires','pairs'},{'expires','pairs','destination'}),
+    _require(isinstance(value,dict) and set(value)=={'expires','pairs','destination'},
              'Invalid relocation options.')
     expires=datetime.fromisoformat(value['expires'].replace('Z','+00:00'))
     _require(expires.utcoffset()==timedelta(0),'UTC expiration required.')
@@ -33,7 +33,7 @@ def _config(raw):
     _require(isinstance(pairs,list) and 1<=len(pairs)<=2 and
              all(isinstance(pair,list) and len(pair)==2 for pair in pairs),'Expected one or two row pairs.')
     _require(len({_id(i) for pair in pairs for i in pair})==2*len(pairs),'Row selections overlap.')
-    return expires,sorted(pairs),_id(value['destination']) if 'destination' in value else None
+    return expires,sorted(pairs),_id(value['destination'])
 
 
 def _get(store,path,**query):
@@ -60,11 +60,12 @@ def _sheet(store,sid):
 
 def _private(store,sheet):
     sid=sheet['id']
-    _require(sheet.get('name')==NAME and sheet.get('accessLevel')=='OWNER' and not sheet.get('workspace'),
+    _require(sheet.get('name')==NAME and sheet.get('accessLevel')=='OWNER',
              'Expected a dedicated, privately owned destination.')
     shares=_get(store,'/shares',assetId=sid,assetType='sheet',sharingInclude='WORKSPACE')
-    _require(isinstance(shares.get('items'),list) and not shares.get('lastKey')
-             and all(s.get('accessLevel')=='OWNER' for s in shares['items']),
+    items=shares.get('items',shares.get('data'))
+    _require(isinstance(items,list) and items and not shares.get('lastKey')
+             and all(s.get('accessLevel')=='OWNER' for s in items),
              'Destination shares could not be verified as private.')
 
 
@@ -127,18 +128,7 @@ def _claim(db,operation):
                  'Previous operation was not verified. Inspect the sheets before any retry.')
 
 
-def _target(store,db,source,destination,expires):
-    candidates=[x['id'] for x in _list(store,'/sheets') if x.get('name')==NAME]
-    _require(len(candidates)<=1 and (destination is None or candidates==[destination]),
-             'Destination does not uniquely match the selected private sheet.')
-    if candidates:
-        sid=_id(candidates[0])
-    else:
-        _check_time(expires)
-        _claim(db,'create:'+NAME)
-        result=store._request('POST','/sheets',body={'name':NAME,'columns':_schema(source)},retries=1)
-        _require(result.get('resultCode')==0 and not result.get('failedItems'),'Destination creation not confirmed.')
-        sid=_id(result['result']['id'])
+def _target(store,sid,source):
     _require(sid!=source['id'],'History cannot be its own destination.')
     target=_sheet(store,sid)
     _private(store,target)
@@ -177,9 +167,7 @@ def run(store,db,config_text):
             _require(_snapshot(store,source,move)==originals[keep],'Archive entries are not exact copies.')
     _require(len({x[0] for x in originals.values()})==len(pairs),'Duplicate pair selection.')
     _require(not missing or len(missing)==len(pairs),'Partial relocation requires office verification.')
-    if missing:
-        _require(any(x.get('name')==NAME for x in _list(store,'/sheets')),'Missing original entries.')
-    target=_target(store,db,source,destination,expires)
+    target=_target(store,destination,source)
     dest=target['id']
     if not missing:
         _require(not target['rows'],'Expected an empty holding sheet before relocation.')

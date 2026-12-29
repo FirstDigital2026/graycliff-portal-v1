@@ -108,24 +108,75 @@ def _packet(token,root,message):
     return dict(message,_direct_request=_VERIFIED,_direct_original=True,_original_mime=raw),files
 
 
-def _process(store,db,token,sid,root,m,key,stats,withdrawn):
+def _confirmed_order(item,m,files):
+    """Require specific order evidence for older NTP and carrier tower forms."""
+    if (item.get('type')!='Standard' or not item.get('city') or not item.get('address')
+            or not re.fullmatch(r'\d{7,12}',str(item.get('pid') or ''))):
+        return False
+    subject=m.get('subject','')
+    pid=str(item['pid'])
+    names=[str(f.get('name','')) for f in files if not f.get('isInline')]
+    if item.get('wo') and item.get('ntp_due') and item.get('wo')!=pid:
+        return bool(re.search(r'\b'+pid+r'\b',subject) and any(
+            re.search(r'\bNTP\b.*\.pdf$',n,re.I)
+            or re.fullmatch(r'WO[_ -]'+re.escape(str(item['wo']))+r'\.zip',n,re.I) for n in names))
+    match=re.search(r'\b([0-9][A-Z]{2}\d{4}[A-Z])\s*-\s*NTP\s*&\s*COP\s*-\s*RIP\s*-',subject,re.I)
+    if not (match and re.search(r'\bPID\s*[:#-]?\s*'+pid+r'\b',subject,re.I)):
+        return False
     import operations_intake as op
-    from intake_monitor import report
+    if (op.normalized_address(subject[match.end():].split(',')[0])!=op.normalized_address(item['address'])
+            or not any(re.fullmatch(re.escape(match[1])+r'\s+CHARTER\s+COP\s+NTP\b.*\.(?:zip|pdf)',n,re.I) for n in names)):
+        return False
+    place=re.fullmatch(r'[^,]+,\s*([^,]+),\s*(SC|NC)(?:\s+\d{5})?\s*',subject[match.end():],re.I)
+    if not place or place[1].strip().casefold()!=item['city'].strip().casefold():
+        return False
+    import intake_order_evidence as orders
+    market=orders._market(item['city'],place[2].upper())
+    if market and item.get('market') and market!=item['market']:
+        return False
+    if market:
+        item['market']=market
+    return True
+
+
+def prepare(store,token,root,m,withdrawn):
+    import operations_intake as op
     import billing_closeout,billing_recaps,kinetic_finance
+    current=' '.join((assignments.cover_note(m)+' '+assignments.current(m)[1][:500]).split())
+    current=re.sub(r'\b(?:when|once) construction is completed\b','on future construction release',current,flags=re.I)
     if re.search(r'\b(?:you (?:already )?(?:done|did|finished|completed)|'
                  r'(?:was|is|were|already) (?:done|completed|finished)|did (?:the )?job for)\b',
-                 ' '.join([assignments.cover_note(m),assignments.current(m)[1][:500]]),re.I):
+                 current,re.I):
         raise ValueError('Check previous work before processing a retrospective packet.')
     m,files=_packet(token,root,m)
     if any(module.candidate(m,files) for module in (billing_closeout,billing_recaps,kinetic_finance)):
-        return False
+        return None
     m['_withdrawn']=withdrawn
-    item=op.message_item(store,m,files)
-    if (item.get('_packets') or item.get('_format_fallback') or not item.get('address')
-            or item.get('market') not in op.AREA or not any(item.get(k) for k in
+    try:
+        item=op.message_item(store,m,files)
+    except ValueError as exc:
+        if str(exc) not in (op.BODY_DISPATCH_FORMAT_HOLD,op.SPECTRUM_SCOPE_HOLD):
+            raise
+        item={}
+    evidence=any(item.get(k) for k in
             ('_verified_work_order','verified_work_package','_body_dispatch','_ntp_confirmed',
-             '_scheduled_cutover','_verified_pid_light_dispatch','incident_id','crq_id'))):
+             '_scheduled_cutover','_verified_pid_light_dispatch','incident_id','crq_id'))
+    if not evidence and not item.get('_packets') and not _confirmed_order(item,m,files):
+        from intake_direct_forms import recover
+        item=recover(m,files,item)
+    if (not item or item.get('_packets') or item.get('_format_fallback') or not item.get('address')
+            or item.get('market') not in op.AREA):
         raise ValueError('Unconfirmed direct assignment.')
+    return m,files,item
+
+
+def _process(store,db,token,sid,root,m,key,stats,withdrawn):
+    import operations_intake as op
+    from intake_monitor import report
+    prepared=prepare(store,token,root,m,withdrawn)
+    if not prepared:
+        return False
+    m,files,item=prepared
     if op.thread_match(store,m) or op.locate(store,item):
         raise ValueError('Check the existing job before attaching directly addressed correspondence.')
     item['_packet_target']=None  # a new row only, rechecked under the job lock
