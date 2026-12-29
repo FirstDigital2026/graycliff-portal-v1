@@ -28,7 +28,7 @@ def _group_files(attachments, documents, orders):
         _require(_name(name) not in index, 'Duplicate filenames prevent matching the documents.')
         index[_name(name)] = (name, text)
     grouped = {pair: [] for pair in orders}
-    unassigned = []
+    unassigned, office_only = [], []
     forms = {}
     node_owners = {}
     for attachment in attachments:
@@ -79,10 +79,15 @@ def _group_files(attachments, documents, orders):
         nodes = {node.upper() for node in formats.NODE.findall(name)}
         nodes.update(node.upper() for _, text in docs for node in formats.NODE.findall(text.replace('_', ' ')))
         matches = set().union(*(node_owners.get(node, set()) for node in nodes))
+        # Retain an unlinked schematic in the office original. A valid order
+        # must not disappear just because a drawing lacks a packet identifier.
+        if not matches and re.search(r'\bschematic\s+fiber\.pdf$',name,re.I) and len(docs)==1:
+            office_only.append(attachment['name'])
+            continue
         _require(len(nodes) == len(matches) == 1 and re.search(r'splice[ _-]*matrix', name, re.I),
                  'A supporting file does not identify a unique job.')
         grouped[matches.pop()].append((attachment, docs))
-    return grouped, forms
+    return grouped, forms, office_only
 
 
 def plan_packets(store, message, attachments, documents, *, allow_new):
@@ -95,7 +100,10 @@ def plan_packets(store, message, attachments, documents, *, allow_new):
     origin, sender = (str(((message.get(field) or {}).get('emailAddress') or {}).get('address') or '')
                       .strip().casefold() for field in ('from', 'sender'))
     subject = str(message.get('subject') or '')
-    request = intake.incoming_request(message)
+    # Trim signatures before evaluating words like "only" and "billing".
+    request, _ = intake.assignments.current(message)
+    named = set(re.findall(r'(?<!\d)(\d{7,12})(?=\s+\d{1,6}\s)',subject))
+    listed = named == {pid for pid, _ in orders}
     instruction = re.split(r'(?im)^\s*(?:thanks\b|thank you\b|regards\b|respectfully\b)', request, maxsplit=1)[0]
     current = subject + '\n' + instruction
     _require(allow_new and re.fullmatch(r'[^@\s]+@graycliffent\.com', origin)
@@ -108,8 +116,8 @@ def plan_packets(store, message, attachments, documents, *, allow_new):
                                r"not (?:a )?new|already (?:sent|assigned)|for comparison|duplicate)\b",
                                current, re.I)
              and intake.category_for_subject(current) == 'Standard'
-             and re.search(r'\b(?:jobs|assignments|orders|NTPs|both|please (?:splice|schedule|complete))\b',
-                           current, re.I),
+             and (listed or re.search(r'\b(?:jobs|assignments|orders|NTPs|both|please (?:splice|schedule|complete))\b',
+                                      current, re.I)),
              'Confirm these are current, separate regular assignments.')
     _require(not intake.thread_match(store, message), 'This conversation already belongs to a job.')
     _require(not intake.email_deadlines.completion_deadline(message, request),
@@ -117,7 +125,7 @@ def plan_packets(store, message, attachments, documents, *, allow_new):
     # Reject explicit non-Spectrum evidence anywhere in the source. A positive
     # result for the bundle is never enough to validate an individual order.
     intake.spectrum_scope(message, attachments, fillin=False, documents=documents)
-    grouped, forms = _group_files(attachments, documents, orders)
+    grouped, forms, office_only = _group_files(attachments, documents, orders)
     packets, sites, targets = [], set(), set()
     for pid, wo in sorted(orders):
         entries = grouped[(pid, wo)]
@@ -135,6 +143,12 @@ def plan_packets(store, message, attachments, documents, *, allow_new):
                  and item['market'] in intake.AREA and item['address'] and item['city'],
                  'An order lacks a unique site, matching identifiers or a supported area.')
         site = intake.normalized_address(item['address'])
+        if listed:
+            title_site = re.search(r'(?<!\d)'+pid+r'\s+('+formats.STREET+r')(?![a-z])',subject,re.I)
+            _require(title_site and intake.normalized_address(title_site[1])==site,
+                     'The subject lists a different site for this order.')
+        if office_only:
+            item['_document_followup'] = 'Unmatched schematic retained in the original email: '+', '.join(office_only)[:250]
         _require(site and site not in sites, 'Work orders share a service address.')
         sites.add(site)
         item['body'] = request
@@ -182,7 +196,10 @@ def save_packets(store, db, token, ledger, message, key, packets, stats, importe
         jobs.append(job)
     with db() as connection:
         connection.execute("INSERT OR REPLACE INTO operations_mail VALUES (?, '', 'Split')", (key,))
+    detail = 'Separate work orders imported: ' + ', '.join(jobs)
+    if packets[0][1].get('_document_followup'):
+        detail = intake.intake_alert_detail(db, token, key, message, detail+'. '+packets[0][1]['_document_followup'])
     if intake.record_intake_state(store, ledger, key, stats, State='Imported',
-                                  Detail='Separate work orders imported: ' + ', '.join(jobs),
+                                  Detail=detail,
                                   **{'Job Key': ''}):
         intake.move_intake_message(token, message['id'], imported, stats)

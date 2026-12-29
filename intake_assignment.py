@@ -258,3 +258,40 @@ def prior_cutover(message, documents):
     return dict(pid=match[1],wo='',address=road,city='',market='',ntp_due='',type='CRQ',
                 subject=subject,body=graph._plain_text(message['body']['content']),crq_id='',incident_id='',
                 calendar_road_only=True,_cutover_source=True)
+
+
+def paired_design(message, attachments, documents, supplied_site):
+    """Paired before/after plans corroborate a PID without relying on a subject typo."""
+    import operations_intake as op
+    subject = message.get('subject','')
+    if not (trusted(message) and job_mailbox(message) and supplied_site and formats.PUSH.search(subject)):
+        return None
+    if not assignment_allowed(subject,current(message)[0]):
+        return None
+    files = {str(a.get('name','')).casefold() for a in attachments if not a.get('isInline')}
+    plans = {(m[1],m[2]) for filename,text in documents
+             if filename.casefold() in files and text.strip()
+             and (m:=re.fullmatch(r'(\d{7,12})[ _-](before|after)[ _-]fiber\.pdf',filename.casefold()))}
+    if len({pid for pid,_ in plans})>1:
+        raise ValueError('The design attachments refer to different projects.')
+    if len(plans)!=2:
+        return None
+    pid = next(iter(plans))[0]
+    cities = graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | set(formats.EXTRA_CITIES) | {'north'}
+    following = subject.lower().split(supplied_site.lower(),1)[-1].strip(' ,.-')
+    towns = [c for c in cities if re.match(re.escape(c)+r'\b',following)]
+    if len(towns)!=1:
+        return None
+    city = towns[0].title()
+    printed=evidence.printed_identifiers(documents,supplied_site,{'pid':pid},attachments)
+    if printed.get('pid',pid)!=pid:
+        raise ValueError('Design title and printed PID disagree.')
+    if printed.get('city'):
+        city=printed['city']
+    if not market(city):
+        return None
+    printed['pid']=pid
+    return dict(pid=pid,wo=printed.get('wo',''),address=printed.get('address',supplied_site),
+                city=city,market=market(city),ntp_due='',type='CRQ' if printed.get('crq_id') else 'Standard',
+                subject=subject,body=graph._plain_text((message.get('body') or {}).get('content','')),
+                printed_identifiers=printed,crq_id=printed.get('crq_id',''),incident_id='',verified_work_package=True)

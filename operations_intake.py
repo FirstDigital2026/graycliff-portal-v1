@@ -1382,6 +1382,10 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
                                       email_site[1] if email_site else '', category)
         if order:
             return order
+        if category == 'Standard' and not is_reply_subject(subject):
+            designs = assignments.paired_design(message, attachments, documents, email_site[1] if email_site else '')
+            if designs:
+                return designs
     if category == 'Standard' and printed.get('crq_id'):
         category = 'CRQ'
     if not pid and category == 'Project':
@@ -1802,13 +1806,13 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
             item['_incident_reply_target'] = (incident_target[1], incident_target[2]['id'])
         if greenfield_target:
             item['_greenfield_reply_target'] = (greenfield_target[1], greenfield_target[2]['id'])
-    if not linked and allow_body_dispatch and not (item.get('address') and item.get('market')) and not item.get('_cutover_source'):
+    if (not linked and allow_body_dispatch and not item.get('_cutover_source') and
+            (not (item.get('address') and item.get('market')) or
+             not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch') or item.get('_verified_work_order')))):
         item = assignments.direct_dispatch(message, attachments, documents, confirmed_scope) or item
     if linked:
         item.update(retained_printed_identifiers(linked[3], item))
-    elif item.get('_cutover_source'):
-        pass  # May only link to an exact existing CRQ at the write boundary.
-    elif allow_verified_regular and (not (item.get('address') and item.get('market'))
+    elif allow_verified_regular and not (item.get('_cutover_source') or item.get('_verified_work_order')) and (not (item.get('address') and item.get('market'))
                                     or not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch'))):
         regular = verified_regular_assignment(message, attachments, documents)
         if regular and (confirmed_scope or regular.get('_verified_work_order')):
@@ -1849,7 +1853,7 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
         try:
             from field_documents import sync_row
             sync_row(store,sid,row['id'])
-            write(store,sid,{'Portal Field Document Review':''},row['id'])
+            write(store,sid,{'Portal Field Document Review':item.get('_document_followup','')},row['id'])
         except Exception:
             write(store,sid,{'Portal Field Document Review':'Field-document extraction needs office review. Original source files remain office-only.'},row['id'])
     # The operational sheets intentionally use comments to mark work complete.
@@ -1926,7 +1930,16 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             raise ValueError('A matching job changed while you were reviewing. Refresh and select the matching job before saving.')
     if found:
         market,sid,row,old = found
+        if item.get('_ntp_confirmed'):
+            old_pid = str(old.get('Portal Project ID') or '')
+            old_wo = str(old.get('Portal Work Order') or '')
+            if ((old_pid and old_pid != item['pid'] and not may_correct_typed_id(old, item, 'pid'))
+                    or (old_wo and old_wo != item['wo'])):
+                raise ValueError('The issued order conflicts with an existing job identifier.')
     else:
+        if (assignments.trusted(message) and '_review_target' not in item
+                and not assignments.assignment_allowed(item['subject'], assignments.current(message)[0])):
+            raise ValueError('Current message is not an active assignment. Check before opening a job.')
         market = item['market']
         if market not in AREA or not item['address']:
             raise ValueError(LOCATION_HOLD)

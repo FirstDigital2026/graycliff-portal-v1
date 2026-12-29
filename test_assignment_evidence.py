@@ -58,6 +58,18 @@ class Assignments(unittest.TestCase):
         self.assertEqual(self.recognize(mail('7999800 50 North St','Attached'),order('Florence','50 North St'))['market'],'Florence')
         self.assertEqual(self.recognize(msg,order('Ninety Six'))['market'],'Columbia')
 
+    def test_before_and_after_agree_on_different_pid(self):
+        msg = mail('7999820 110 Fictional Rd Aiken Push Light','Respectfully')
+        docs = [('7999800_BEFORE_FIBER.pdf','Span'),('7999800_AFTER_FIBER.pdf','Span')]
+        with patch.object(op.graph,'_candidate_document_texts',return_value=docs):
+            item = op.message_item(self.store,msg,[{'name':name} for name,_ in docs])
+        self.assertEqual((item['pid'],item['city'],item['market']),('7999800','Aiken','Columbia'))
+        self.assertEqual(item['printed_identifiers']['pid'],'7999800')
+        self.assertFalse(assignments.paired_design(msg,[{'name':docs[0][0]}],docs,'110 Fictional Rd'))
+        mixed = [docs[0],('7999801_AFTER_FIBER.pdf','Span')]
+        with self.assertRaisesRegex(ValueError,'different projects'):
+            assignments.paired_design(msg,[{'name':name} for name,_ in mixed],mixed,'110 Fictional Rd')
+
     def test_generic_direct_dispatch_and_forward(self):
         for request in ('Please dispatch a splicer to 50 Example Road, Florence, SC 29501.',
                         'Please fix this MST.\nJob address: 50 Example Road, Florence, SC 29501.'):

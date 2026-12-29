@@ -35,6 +35,22 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(draft['parent'],self.route['messageId']);self.assertIn('received this job',draft['text']);self.assertIn('First Digital Operations',draft['text'])
         self.assertNotIn('completed',draft['text']);self.assertNotIn('technician',draft['text'])
 
+    def test_split_order_receipt_has_its_own_conversation(self):
+        import base64
+        from email.parser import BytesParser
+        from email import policy
+        receipt.reserve(self.db,self.job,self.key)
+        with patch.object(mail,'resolve_thread',return_value=self.route),patch.object(receipt.graph,'_request') as send:
+            for _ in range(2):
+                self.assertEqual(receipt.finish(self.store,self.db,'fake',self.job,self.key,separate=True),'ACCEPTED')
+            send.assert_called_once()
+            raw = base64.b64decode(send.call_args.kwargs['body'])
+            notice = BytesParser(policy=policy.default).parsebytes(raw)
+            self.assertEqual(notice['Subject'],'Job received - 901 Fictional St')
+            self.assertNotIn('In-Reply-To',notice)
+            self.assertNotIn('References',notice)
+            self.assertEqual(str(notice['To']),'dispatch@example.invalid')
+
     def test_uncertain_send_never_retries(self):
         receipt.reserve(self.db,self.job,self.key)
         with patch.object(mail,'resolve_thread',return_value=self.route),patch.object(receipt.graph,'_request',side_effect=TimeoutError) as send:
