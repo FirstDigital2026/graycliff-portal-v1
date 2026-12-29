@@ -1,6 +1,7 @@
 """Reconcile an explicitly withdrawn assignment and linked work phases."""
 import json
 import re
+import intake_assignment as assignments
 
 
 class Withdrawn(ValueError):
@@ -9,6 +10,83 @@ class Withdrawn(ValueError):
 
 class GuardReview(ValueError):
     """Conflicting job evidence needs an office alert even on an existing thread."""
+
+
+_STREET=re.compile(r'(?<![\w:/.])'+assignments._STREET+r'\b',re.I)
+_UNIT=re.compile(
+    r'[\s,]*(?:(?:(?P<kind>unit|apartment|apt|suite|ste|building|bldg|lot)\b\.?\s*#?\s*|#\s*)'
+    r'(?P<number>(?!\d{7,}\b)[a-z0-9][a-z0-9-]{0,9})\b|(?P<bare>[a-z]|\d{1,3}[a-z]?)'
+    r'(?=\s*(?:[,;]|\.(?!\d)|$|'+assignments._CITY+r'\b)))',re.I)
+_HAS_UNIT=re.compile(r'#|\b(?:unit|apt|apartment|suite|ste|building|bldg|lot)\b|\s(?:[a-z]|\d{1,3}[a-z]?)$',re.I)
+_ALIASES={'loop':'lp','place':'pl','terrace':'ter','trail':'trl','boulevard':'blvd',
+          'parkway':'pkwy','circle':'cir','trace':'trce','extension':'ext'}
+_TOWN=re.compile(r'\b('+assignments._CITY+r')[, ]+(?:SC|South Carolina)\b',re.I)
+
+
+def city_key(city):
+    city=re.sub(r'(?:,|\s)+(?:S\.?C\.?|South Carolina)(?:\s+\d{5}(?:-\d{4})?)?$','',
+                str(city or '').strip(),flags=re.I)
+    return re.sub('[^a-z0-9]','',city.casefold())
+
+
+def city_conflict(old,*texts):
+    city=city_key(old.get('City'))
+    return bool(city and any(city_key(town)!=city for text in texts for town in _TOWN.findall(text)))
+
+
+def sites(text):
+    """Compare service addresses without treating a bare street as a unit."""
+    import operations_intake as op
+    found=set()
+    text=str(text or '')
+    for street in _STREET.finditer(text):
+        key=op.normalized_address(re.sub(r'\b[a-z]+\b',lambda m:_ALIASES.get(m[0],m[0]),street[0].lower()))
+        unit=_UNIT.match(text,street.end())
+        suffix=''
+        if unit:
+            kind=(unit['kind'] or '').lower()
+            label={'building':'Bldg','bldg':'Bldg','lot':'Lot','ste':'Suite','suite':'Suite'}.get(kind,'Unit')
+            suffix=label+' '+(unit['number'] or unit['bare']).upper()
+        found.add((key,suffix))
+    return found
+
+
+def same_unit_site(title,item):
+    address=str(item.get('address') or '')
+    if not _HAS_UNIT.search(address) or not _HAS_UNIT.search(title):
+        return False
+    incoming=sites(address)
+    return len(incoming)==1 and bool(next(iter(incoming))[1]) and incoming==sites(title)
+
+
+def prepare_site(message,item):
+    """Retain a unit explicitly tied to the same street in the current assignment."""
+    if ('_review_target' in item or (item.get('printed_identifiers') or {}).get('address')
+            or not item.get('address') or not assignments.trusted(message)
+            or not assignments.job_mailbox(message) or message.get('isDraft')):
+        return
+    parsed=sites(item['address'])
+    stated=sites(message.get('subject'))|sites(assignments.cover_note(message))
+    if len(parsed)!=1 or not stated:
+        return
+    street,unit=next(iter(parsed))
+    units={suffix for key,suffix in stated if key==street and suffix}
+    if not units:
+        return
+    if len(units)>1 or unit and unit not in units:
+        raise GuardReview('The request identifies different units. Confirm the correct service address.')
+    if not unit:
+        item['address']=str(item['address']).rstrip(' ,.')+' '+next(iter(units))
+
+
+def site_conflict(old,item):
+    city=city_key(old.get('City'))
+    incoming=city_key(item.get('city'))
+    if city and incoming and city!=incoming:
+        return True
+    current=sites(item.get('address'))
+    stored=sites(old.get('Task Name'))
+    return bool(current and stored and current!=stored)
 
 
 def withdrawals(entries):
@@ -83,14 +161,8 @@ def check_match(target,item,linked):
             ((evidence.get('pid') and str(evidence['pid'])==str(old.get('Portal Project ID')))
              or (prior and evidence.get('crq_id')==prior))):
         return
-    def streets(text):
-        pattern=r'\b'+op.assignments._STREET+r'\b(?:[ \t]+(?:UNIT|APT|STE|SUITE|BLDG|LOT|#)[ \t]*[\w-]{1,10})?'
-        return {op.normalized_address(re.sub(r'\bloop\b','lp',m[0],flags=re.I))
-                for m in re.finditer(pattern,text,re.I)}
-    incoming=streets(str(item.get('address') or ''))
-    existing=streets(title)
-    if incoming and existing and incoming!=existing:
-        raise GuardReview('The same identifier names a different street or unit. Verify the work site before linking.')
+    if site_conflict(old,item):
+        raise GuardReview('The same identifier names a different city, street or unit. Verify the work site before linking.')
 
 
 def phase_matches(found,item,linked):

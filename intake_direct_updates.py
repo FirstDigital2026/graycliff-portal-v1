@@ -55,6 +55,11 @@ _REQUEST = re.compile(r'\b(?:(?:please|need (?:you|someone) to|can you|could you
 _HOLD = re.compile(r"(?:please )?(?:(?:this|this (?:one|job)|the job) (?:is|has been put) (?:now )?on hold"
                    r"|(?:hold|pause|stop) (?:work on )?(?:this|the) (?:one|job|work|project|dispatch))"
                    r"(?: for now)?[.!]?",re.I)
+_PRIVATE_STOP = re.compile(
+    r"\b(?:do not|don't) (?:dispatch|roll|send (?:out )?(?:a |the |your )?(?:crew|splicer|truck|tech))\b"
+    r"|\b(?:hold|pause|stop|cancel|disregard|withdraw) (?:work on )?(?:this |the |that )?"
+    r"(?:job|work order|dispatch|field work|crew|truck roll|installation|cutover|outage)\b"
+    r"|\b(?:stop work|stand down|(?:this|the) (?:job|dispatch) is on hold)\b",re.I)
 
 
 def _note(m):
@@ -68,13 +73,22 @@ def classify(m):
     if not assignments.trusted(m) or m.get('isDraft'):
         return ''
     subject=str(m.get('subject') or '').strip()
-    if _AUTO.match(subject) or direct._PRIVATE.search(subject):
+    if _AUTO.match(subject):
         return ''
     checked=dict(m,_direct_request=direct._VERIFIED)
     note=_note(checked)
     reply=bool(_REPLY.match(subject))
-    if direct._PRIVATE.search(note) and not _REQUEST.search(note):
-        return ''
+    if direct._PRIVATE.search(subject) or direct._PRIVATE.search(note):
+        # A financial term vetoes copying this message, never an explicit
+        # direction to stop field work. The only output is a fixed warning.
+        if stop:=_PRIVATE_STOP.search(note):
+            # "Do not dispatch. Waiting on ..." is an immediate instruction.
+            # Keep questions and hypothetical directives review-only.
+            clause=re.split(r'[.!?]\s+',note[:stop.start()])[-1]
+            tail=re.split(r'[.!](?:\s|$)',note[stop.end():],maxsplit=1)[0]
+            return 'conditional' if (_CONDITION.search(clause) or '?' in tail
+                                     or re.search(r'\b(?:if|unless)\b',tail,re.I)) else 'stop'
+        return 'request' if _REQUEST.search(note) and not direct._PRIVATE.search(subject) else ''
     # Current words above any quote are controls. A forwarded attachment
     # revision may also be described by the first addressed carrier handoff.
     if _HOLD.fullmatch(note):
@@ -117,6 +131,8 @@ def identifiers(m):
     thread=str(m.get('conversationId') or '').strip()
     if thread:
         yield 'thread:'+thread
+    if m.get('internetMessageId'):
+        yield 'original:'+str(m['internetMessageId']).strip()
     subject=str(m.get('subject') or '')
     # Construction, an emergency and a planned cutover can share a PID.
     # A ticket-specific pause must not sideline a different work phase.
@@ -133,10 +149,24 @@ def identifiers(m):
         phase='standard'
     for number in re.findall(r'\b(?:PID|PRISM)(?: ID)?[: #=-]*(\d{7,12})\b',subject,re.I):
         yield 'pid:'+phase+':'+number
+    lead=re.match(r'^\s*(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)*(\d{7,12})\s+\d{1,6}\s+',subject,re.I)
+    if lead:
+        yield 'pid:'+phase+':'+lead[1]
+    for number in re.findall(r'\b(?:NTP|WO|work order)(?: number)?[: #=-]*(\d{6,12})\b',subject,re.I):
+        yield 'wo:'+phase+':'+number
 
 
-def scopes(owner,m):
-    return {hashlib.sha256((owner+'\n'+identity).encode()).hexdigest() for identity in identifiers(m)}
+def scopes(owner,m,*,control=False):
+    keys=set(identifiers(m))
+    if control:
+        # Outlook conversation IDs may differ across recipient mailboxes.
+        # Match only the exact reply parent, not unrelated older ancestors.
+        for header in m.get('internetMessageHeaders') or ():
+            if str(header.get('name') or '').casefold()=='in-reply-to':
+                parent=str(header.get('value') or '').strip()
+                if re.fullmatch(r'<[^<>\s]+>',parent):
+                    keys.add('original:'+parent)
+    return {hashlib.sha256((owner+'\n'+identity).encode()).hexdigest() for identity in keys}
 
 
 def hold(store,token,root,m):

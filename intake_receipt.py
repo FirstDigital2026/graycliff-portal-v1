@@ -29,6 +29,54 @@ def _active(area, values):
             and str(values.get('Done') or '').lower() not in ('true','yes','1'))
 
 
+class _ReceiptBlocked(ValueError):
+    """Only controlled, noncustomer text from this exception goes to the office."""
+
+
+def _current_job(store,sid,rid,area,key):
+    import operations_intake as intake
+    try:
+        sheet=store.get_sheet(sid,force=True)
+        matches=[intake.vals(sheet,r) for r in sheet['rows'] if str(r['id'])==rid]
+    except Exception as exc:
+        raise _ReceiptBlocked('Current job details could not be confirmed.') from exc
+    if len(matches)!=1:
+        raise _ReceiptBlocked('The active job is missing or ambiguous.')
+    values=matches[0]
+    if (not _active(area,values) or values.get('Date Completed')
+            or str(values.get('Archived') or '').strip().casefold() in ('true','yes','1')
+            or re.search(r'\b(?:hold|archived|deleted)\b',str(values.get('Status') or ''),re.I)):
+        raise _ReceiptBlocked('The job is on hold, closed or no longer active.')
+    if values.get('Portal Intake Key')!=key or not str(values.get('Task Name') or '').strip():
+        raise _ReceiptBlocked('The job title or original intake source could not be confirmed.')
+    return values
+
+
+class _ReceiptSource:
+    """Pin the retained original while resolving a possibly forwarded thread."""
+    def __init__(self,store,key):
+        import operations_intake as intake
+        self.store=store
+        self.names=intake.review_source_names(key)
+        self.original=None
+
+    def list_row_attachments(self,sid,rid):
+        try:
+            files=[a for a in self.store.list_row_attachments(sid,rid) if a.get('name') in self.names]
+        except Exception as exc:
+            raise _ReceiptBlocked('The original email could not be confirmed.') from exc
+        if len(files)!=1 or not files[0].get('id') or str(files[0].get('size'))=='0':
+            raise _ReceiptBlocked('The original email is missing, empty or ambiguous.')
+        identity=tuple(files[0].get(k) for k in ('id','name','size','createdAt'))
+        if self.original is not None and self.original!=identity:
+            raise _ReceiptBlocked('The original email changed during verification.')
+        self.original=identity
+        return files
+
+    def download_attachment(self,*args):
+        return self.store.download_attachment(*args)
+
+
 def _recovery_route(store,token,sid,rid,key,values,separate):
     """Check the retained MIME identity, then resolve that same copy and no other."""
     import operations_intake as intake
@@ -71,34 +119,27 @@ def finish(store,db,token,jobkey,key,*,expected_route=None,separate=False,recove
             return 'PAUSED'
         import operations_intake as intake
         area,rid=jobkey.split(':');sid=intake.AREA[area.title()]
-        sheet=store.get_sheet(sid,force=True);record=next((r for r in sheet['rows'] if str(r['id'])==rid),None)
-        if not record:raise ValueError('New job no longer exists.')
-        values=intake.vals(sheet,record)
-        if not _active(area,values):
-            raise ValueError('A held or closed job cannot be acknowledged.')
-        if values.get('Portal Intake Key')!=key:raise ValueError('Receipt source does not identify this new job.')
-        class SourceStore:
-            def list_row_attachments(self,sheet_id,row_id):
-                return [a for a in store.list_row_attachments(sheet_id,row_id) if a.get('name') in intake.review_source_names(key)]
-            def download_attachment(self,*args):return store.download_attachment(*args)
-        route=(_recovery_route(store,token,sid,rid,key,values,separate) if recovery else
-               mail.resolve_thread(SourceStore(),token,{'sheetId':sid,'rowId':rid}))
+        values=_current_job(store,sid,rid,area,key)
+        source=_ReceiptSource(store,key)
+        route=(_recovery_route(source,token,sid,rid,key,values,separate) if recovery else
+               mail.resolve_thread(source,token,{'sheetId':sid,'rowId':rid}))
         if expected_route is not None and route != expected_route:
-            raise ValueError('Receipt routing changed after approval.')
+            raise _ReceiptBlocked('Receipt routing changed after approval.')
         message=draft(jobkey,str(values.get('Task Name','')),route)
         if separate:
             message.update(subject='Job received - '+message['title'],parent='',references=[])
         # A local serialization failure is safe for office retry. Only claim
         # transport once we have the complete message ready for Microsoft.
         payload=base64.b64encode(mail.mime_message(message))
-        if recovery:
-            # A hold, transfer or closure can occur while fetching the MIME.
-            refreshed=store.get_sheet(sid,force=True)
-            latest=[intake.vals(refreshed,r) for r in refreshed['rows'] if str(r['id'])==rid]
-            if (len(latest)!=1 or not _active(area,latest[0])
-                    or any(latest[0].get(field)!=values.get(field) for field in
-                           ('Portal Intake Key','Task Name','Portal Project ID','Portal Work Order'))):
-                raise ValueError('Job changed while verifying acknowledgment recovery.')
+        # Original-thread lookup and serialization can outlast an office edit.
+        # Recheck after both, immediately before the atomic transport claim.
+        if source.original is not None:
+            source.list_row_attachments(sid,int(rid))
+        latest=_current_job(store,sid,rid,area,key)
+        if any(latest.get(field)!=values.get(field) for field in
+               ('Task Name','City','Portal Project ID','Portal Work Order',
+                'Portal Job Type','Portal CRQ ID','Portal Incident ID')):
+            raise _ReceiptBlocked('Job details changed while preparing the acknowledgment.')
         with db() as c:
             changed=c.execute("UPDATE intake_receipts SET state='DISPATCHING',draft=?,detail='Receipt claimed before transport.' WHERE job_key=? AND message_key=? AND state='WAITING_SOURCE'",(json.dumps(message),jobkey,key)).rowcount
         if changed!=1:return 'ALREADY_CLAIMED'
@@ -115,10 +156,19 @@ def finish(store,db,token,jobkey,key,*,expected_route=None,separate=False,recove
             return state
         with db() as c:c.execute("UPDATE intake_receipts SET state='ACCEPTED',detail='Receipt accepted by Microsoft; delivery not confirmed.' WHERE job_key=? AND state='DISPATCHING'",(jobkey,))
         return 'ACCEPTED'
-    except Exception:
+    except Exception as exc:
+        blocked=isinstance(exc,_ReceiptBlocked)
+        detail=(f'No acknowledgment sent. {exc} Check the job and original email before retrying.' if blocked else
+                'Original-thread receipt needs review. Job import remains saved; no recipients guessed.')
         with db() as c:
-            c.execute("UPDATE intake_receipts SET state='NEEDS_REVIEW',detail='Original-thread receipt needs review. Job import remains saved; no recipients guessed.' WHERE job_key=? AND message_key=? AND state='WAITING_SOURCE'",(jobkey,key))
-            return c.execute('SELECT state FROM intake_receipts WHERE job_key=?',(jobkey,)).fetchone()[0]
+            changed=c.execute("UPDATE intake_receipts SET state='NEEDS_REVIEW',detail=? WHERE job_key=? AND message_key=? AND state='WAITING_SOURCE'",(detail,jobkey,key)).rowcount
+            state=c.execute('SELECT state FROM intake_receipts WHERE job_key=?',(jobkey,)).fetchone()[0]
+        if changed and blocked:
+            # Queue under the same per-job key as reconciliation. Only the
+            # monitor sends the office alert, even if two workers race here.
+            from intake_monitor import report
+            report(db,None,{},'receipt:'+jobkey,'Job acknowledgment needs attention',detail,jobkey)
+        return state
 
 
 RECOVERY_CONFIG = 'GRAYCLIFF_RECEIPT_RECOVERY'
