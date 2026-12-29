@@ -153,7 +153,8 @@ def office_status(store, db, jobkey, action='status'):
                                      ('Office requested a verified retry.', jobkey,key,state)).rowcount
     if not claimed:
         return office_status(store,db,jobkey)
-    finish(store,db,token,jobkey,key)
+    separate = str(matches[0].get('Detail') or '').startswith('Work order saved separately from the source email ')
+    finish(store,db,token,jobkey,key,separate=separate)
     return office_status(store,db,jobkey)
 
 

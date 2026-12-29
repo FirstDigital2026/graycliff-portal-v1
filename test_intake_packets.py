@@ -56,6 +56,21 @@ class PacketTests(unittest.TestCase):
         self.assertEqual(self.message['conversationId'], 'shared')
         self.assertIsNone(packets.plan_packets(self.store, self.message, [], self.docs[:1], allow_new=True))
 
+    def test_signature_only_email_lists_both_jobs_in_subject(self):
+        self.message['subject'] = '7999991 901 First Rd. 7999992 902 Second St'
+        self.message['body'] = {'content':'Respectfully\nSignature\nImportant: For intended recipient only.'}
+        orphan = 'Example_SCHEMATIC_FIBER.pdf'
+        self.files.append(file(orphan, b'Unlabeled design'))
+        self.docs.append((orphan,'Splice case 42'))
+        plans = self.plan()
+        self.assertEqual(len(plans),2)
+        for _,item,files in plans:
+            self.assertIn(orphan,item['_document_followup'])
+            self.assertNotIn(orphan,[a['name'] for a in files])
+        self.message['subject'] = self.message['subject'].replace('901 First','999 Wrong')
+        with self.assertRaisesRegex(ValueError,'different site'):
+            self.plan()
+
     def test_unknown_attachment_mixed_zip_or_shared_node_never_split(self):
         self.files.append(file('which.pdf', b'unlabeled'))
         self.docs.append(('which.pdf', 'Unlabeled plan'))
