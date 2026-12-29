@@ -34,6 +34,13 @@ class DirectForms(unittest.TestCase):
         m['_direct_request']=True
         self.assertIsNone(forms.recover(m,[],None))
 
+    def test_outlook_formatting(self):
+        m=mail(self.start,self.first+self.second)
+        m['body']['content']='<head><style>p {margin:1px}</style></head>[cid:image01]<br>'+m['body']['content'].replace('Sent:','  Sent:  ').replace('Subject:', ' Subject: ')
+        self.assertEqual(forms.recover(m,[],None)['address'],'123 Sample Rd')
+        m['body']['content']='Cancel dispatch.<br>'+m['body']['content']
+        self.assertIsNone(forms.recover(m,[],None))
+
     def test_do_not_resurrect(self):
         for data in [self.first.replace('May 5','May 2')+self.second,
                      self.first+self.second.replace('8Z85E','5Y12E'),

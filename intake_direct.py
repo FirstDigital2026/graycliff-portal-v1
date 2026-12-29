@@ -80,6 +80,21 @@ def _get(token,root,m,raw=False):
     return graph._request('GET',root+'/messages/'+quote(m['id'],safe='')+('/$value' if raw else '?'+query),token=token)
 
 
+def _rendered(token,root,m):
+    """Ask Outlook for its own plain rendering when a forwarded table obscures the headers."""
+    if str((m.get('body') or {}).get('contentType','')).casefold()!='html':
+        return m
+    url=root+'/messages/'+quote(m['id'],safe='')+'?'+urlencode(
+        {'$select':'id,internetMessageId,subject,body,from,receivedDateTime'})
+    other=graph._request('GET',url,token=token,headers={'Prefer':'outlook.body-content-type="text"'})
+    if (any(other.get(k)!=m.get(k) for k in ('id','internetMessageId','subject','from','receivedDateTime'))
+            or str((other.get('body') or {}).get('contentType','')).casefold()!='text'):
+        return m
+    # Preserve display addresses in Outlook's angle brackets through HTML cleanup.
+    from html import escape
+    return dict(m,body={'contentType':'text','content':escape(other['body']['content'],quote=False)})
+
+
 def _packet(token,root,message):
     import operations_intake as op
     raw=_get(token,root,message,True)
@@ -163,7 +178,12 @@ def prepare(store,token,root,m,withdrawn):
              '_scheduled_cutover','_verified_pid_light_dispatch','incident_id','crq_id'))
     if not evidence and not item.get('_packets') and not _confirmed_order(item,m,files):
         from intake_direct_forms import recover
-        item=recover(m,files,item)
+        backup=recover(m,files,item)
+        if not backup:
+            rendered=_rendered(token,root,m)
+            if rendered is not m and candidate(rendered):
+                backup=recover(rendered,files,item)
+        item=backup
     if (not item or item.get('_packets') or item.get('_format_fallback') or not item.get('address')
             or item.get('market') not in op.AREA):
         raise ValueError('Unconfirmed direct assignment.')
