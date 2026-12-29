@@ -32,6 +32,7 @@ from datetime import date, datetime, timedelta, timezone
 import graph_import as graph
 import intake_formats as formats
 import intake_evidence as evidence
+import intake_assignment as assignments
 import email_deadlines
 
 AREA = {'Florence': 2515846899388292, 'Columbia': 8067039099834244}
@@ -668,7 +669,7 @@ def body_dispatch(message, attachments=(), documents=()):
 LIGHT_FORWARD_SUBJECT = re.compile(
     r'(?:(?P<account>8349\d{12})[ \t]+(?P<site>'+formats.STREET+r')\s*,\s*'
     r'(?P<city>[A-Za-z][A-Za-z .\x27-]{1,34})\s*,\s*SC\s+Node\s+(?P<site_node>\d[A-Z]\d{1,3}E)'
-    r'|(?:no[ /-]+light(?:[ /-]+low[ /-]+light)?|low[ /-]+light)\s+(?P<node>\d[A-Z]\d{1,3}E))',
+    r'|(?:(?:FTT[HP]|TC|FTTX|FIBER|SERVICE|TROUBLE|CALL|REPAIR|NODE)[ :/-]+)*(?:no[ /-]+light(?:[ /-]+low[ /-]+light)?|low[ /-]+light)\s+(?P<node>\d[A-Z]\d{1,3}E))',
     re.I,
 )
 LIGHT_FORWARD_PREFIX = re.compile(r'^(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)+', re.I)
@@ -688,6 +689,7 @@ LIGHT_FORWARD_SUBJECT_LINE = re.compile(
     r'(?im)^[ \t]*Subject:[ \t]*([^\r\n]+)(?:\n[ \t]*(\d[A-Z]\d{1,3}E)[ \t]*\n)?',
 )
 LIGHT_STATUS = re.compile(r'\b(?:no|low)[ /-]+light\b', re.I)
+LOCATION_HOLD = 'Area or job location is missing. Office review required before releasing to techs.'
 LIGHT_RESOLUTION_HOLD = 'Incident thread includes a resolution. Review before opening another active outage.'
 
 
@@ -1124,22 +1126,29 @@ def forwarded_pid_light_dispatch(message, attachments, documents):
     request = first[title.end():]
     # A future request for closeout pictures isn't a completion report. Retain
     # the actual completion/cancellation hold for the source thread.
+    # A service suffix may follow the road type. Retain it in the job
+    # identity and check the same suffix on the field report if present.
+    service_street = formats.STREET + r'(?:[ \t]+(?:[A-Z](?=[ \t]*,)|(?:UNIT|APT|STE|SUITE|BLDG|LOT|#)[ \t]*[\w-]{1,10}))?'
     dispatch = re.compile(
-        r'\bplease[ \t]+(?:send|dispatch|roll)[ \t]+(?:a[ \t]+|the[ \t]+|your[ \t]+)?(?:fiber[ \t]+)?splicer[ \t]+to[ \t]+'
-        r'(?P<address>'+formats.STREET+r')[ \t]*,?[ \t]+'
+        r'\b(?:please\s+)?(?:send|dispatch|roll|engage)\s+(?:out\s+)?(?:(?:a|the|your)\s+)?'
+        r'(?:fiber\s+)?splicer\s+(?:out\s+|over\s+)?(?:to|at)\s+'
+        r'(?P<address>'+service_street+r')[ \t]*,?[ \t]+'
         r'(?P<city>[A-Za-z][A-Za-z .\x27-]{1,34}?)[ \t]*,?[ \t]*(?P<state>SC[ \t]+)?'
-        r'(?P<zip>\d{5})(?:-\d{4})?[ \t]*[.!]?[ \t]*(?=\n|$)', re.I)
+        r'(?P<zip>\d{5})(?:-\d{4})?(?=[ \t]*(?:[.!;]|\n|$))', re.I)
     hits = list(dispatch.finditer(request))
     pids = set(re.findall(r'(?im)^[ \t]*PID(?:[ \t]+for[ \t]+billing)?[ \t]*[:#-][ \t]*(\d{6,12})[ \t]*[.!]?[ \t]*$', request))
     if len(hits) != 1 or len(pids) != 1:
         return None
     hit = hits[0]
+    if (re.search(r'\b(?:if|whether|should we|can I|may need to|do not|never|no need to)\b[^.!?\n]{0,80}$', request[:hit.start()], re.I)
+            or len({normalized_address(m.group()) for m in re.finditer(service_street, request, re.I)}) > 1):
+        raise ValueError('Forwarded light dispatch needs one unconditional crew destination.')
     address, city = hit['address'].strip(), hit['city'].strip().title()
     street, town = normalized_address(address), city.casefold()
     pid = next(iter(pids))
     if match['site'] and (normalized_address(match['site']),match['city'].casefold()) != (street,town):
         raise ValueError('Forwarded light dispatch has conflicting service locations. Office review required.')
-    full_site = re.compile(r'(?im)^[ \t]*(?:Address|Adress)[ \t]*:[ \t]*(?P<site>'+formats.STREET+r')'
+    full_site = re.compile(r'(?im)^[ \t]*(?:(?:Address|Adress)[ \t]*:[ \t]*)?(?P<site>'+service_street+r')'
                            r'[ \t]*,?[ \t]+(?P<city>[A-Za-z][A-Za-z .\x27-]{1,34}?)[ \t]*,?[ \t]+SC[ \t]+'
                            r'(?P<zip>\d{5})(?:-\d{4})?[ \t]*[.!]?[ \t]*$')
     related = []
@@ -1264,7 +1273,7 @@ def forwarded_morning_light_dispatch(message, attachments, documents):
 
 def morning_light_retry(fields, checked_at):
     if (fields.get('State') != 'Needs review' or fields.get('Job Key')
-            or str(fields.get('Detail') or '').split(' Office alert:',1)[0] not in {BODY_DISPATCH_FORMAT_HOLD, LIGHT_RESOLUTION_HOLD}):
+            or str(fields.get('Detail') or '').split(' Office alert:',1)[0] not in {BODY_DISPATCH_FORMAT_HOLD, LIGHT_RESOLUTION_HOLD, LOCATION_HOLD}):
         return False
     subject = str(fields.get('Subject') or '')
     if not re.match(r'^(?:FW|FWD):', subject.strip(), re.I) or not light_forward_subject(subject):
@@ -1351,7 +1360,7 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
             return dispatch
         if allow_body_dispatch and (dispatch := forwarded_port_dispatch(message, attachments, documents)):
             return dispatch
-        if (allow_body_dispatch or morning_light_retry_detail == LIGHT_RESOLUTION_HOLD) and (dispatch := forwarded_pid_light_dispatch(message, attachments, documents)):
+        if (allow_body_dispatch or morning_light_retry_detail in {LIGHT_RESOLUTION_HOLD, LOCATION_HOLD}) and (dispatch := forwarded_pid_light_dispatch(message, attachments, documents)):
             return dispatch
         if dispatch := forwarded_morning_light_dispatch(message, attachments, documents):
             return dispatch
@@ -1361,6 +1370,18 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
     category = approval.get('type') or category_for_message(subject, body)
     if category == 'Standard':
         category = current_graycliff_assignment_type(message, subject) or category
+    if category == 'CRQ':
+        scheduled = assignments.scheduled_cutover(message, documents)
+        if scheduled:
+            return scheduled
+        prior_packet = assignments.prior_cutover(message, documents)
+        if prior_packet:
+            return prior_packet
+    if not ntp and allow_verified_regular and not printed.get('crq_id'):
+        order = assignments.work_order(message, attachments, documents, pid[1] if pid else '',
+                                      email_site[1] if email_site else '', category)
+        if order:
+            return order
     if category == 'Standard' and printed.get('crq_id'):
         category = 'CRQ'
     if not pid and category == 'Project':
@@ -1681,6 +1702,10 @@ def reviewed_cutover_match(store, message):
 
 def message_item(store, message, attachments, *, allow_body_dispatch=True, allow_verified_regular=True, morning_light_retry_detail=''):
     documents = graph._candidate_document_texts(attachments)
+    from intake_packets import plan_packets
+    packets = plan_packets(store, message, attachments, documents, allow_new=allow_body_dispatch)
+    if packets:
+        return {'_packets':packets}
     fillin = spectrum_market_fillin(message, attachments, documents)
     confirmed_scope = spectrum_scope(message, attachments, fillin=fillin or False, documents=documents)
     linked = thread_match(store,message)
@@ -1726,6 +1751,11 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
                         'incident_id':incident}
         if not str(exc).startswith('Email format needs review:'):
             raise
+        if not linked and allow_body_dispatch:
+            fallback = assignments.direct_dispatch(message, attachments, documents, confirmed_scope)
+            if fallback:
+                fallback['email_deadline'] = email_deadlines.completion_deadline(message, fallback['body'])
+                return fallback
         subject = str(message.get('subject',''))
         incident = formats.incident_id(subject)
         sender = str(message.get('from', {}).get('emailAddress', {}).get('address', '')).lower()
@@ -1772,8 +1802,12 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
             item['_incident_reply_target'] = (incident_target[1], incident_target[2]['id'])
         if greenfield_target:
             item['_greenfield_reply_target'] = (greenfield_target[1], greenfield_target[2]['id'])
+    if not linked and allow_body_dispatch and not (item.get('address') and item.get('market')) and not item.get('_cutover_source'):
+        item = assignments.direct_dispatch(message, attachments, documents, confirmed_scope) or item
     if linked:
         item.update(retained_printed_identifiers(linked[3], item))
+    elif item.get('_cutover_source'):
+        pass  # May only link to an exact existing CRQ at the write boundary.
     elif allow_verified_regular and (not (item.get('address') and item.get('market'))
                                     or not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch'))):
         regular = verified_regular_assignment(message, attachments, documents)
@@ -1783,11 +1817,11 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
             item = regular
     # Replies may inherit the scope of one exact existing operational job.
     # New jobs require affirmative Spectrum evidence, not just a PID or city.
-    if not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch') or item.get('_verified_work_order')) and not linked and not locate(store,item):
+    if not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch') or item.get('_verified_work_order') or item.get('_cutover_source')) and not linked and not locate(store,item):
         if getattr(documents, 'unavailable', 0):
             raise IncompleteIntakeEvidence('An attachment could not be read for job evidence.')
         raise ValueError(SPECTRUM_SCOPE_HOLD)
-    if not linked and not (item.get('address') and item.get('market')) and getattr(documents, 'unavailable', 0):
+    if not linked and not item.get('_cutover_source') and not (item.get('address') and item.get('market')) and getattr(documents, 'unavailable', 0):
         raise IncompleteIntakeEvidence('An attachment could not be read for the job location.')
     item['email_deadline'] = email_deadlines.completion_deadline(message, item['body'])
     return item
@@ -1824,7 +1858,8 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
     # and extracted attachments above, with its receipt in the intake ledger.
     if db is not None:
         import intake_receipt
-        state['acknowledgment']=intake_receipt.finish(store,db,token,jobkey,key)
+        options = {'separate':True} if message.get('_separate_packet') else {}
+        state['acknowledgment']=intake_receipt.finish(store,db,token,jobkey,key,**options)
     return jobkey
 
 def retained_printed_identifiers(row, item):
@@ -1850,10 +1885,20 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     state.pop("acknowledgment",None)
     linked = thread_match(store,message)
     found = locate(store,item,linked)
+    if '_packet_target' in item and item['_packet_target'] != ((found[1],found[2]['id']) if found else None):
+        raise ValueError('A work packet changed during intake. Check the matching job before retrying.')
+    if item.get('_cutover_source'):
+        if not found:
+            raise ValueError(LOCATION_HOLD)
+        if (found[3].get('Portal Job Type') != 'CRQ' or str(found[3].get('Portal Project ID')) != item['pid']
+                or not re.search(r'\b'+re.escape(item['address'].rsplit(' ',1)[0])+r'\b',str(found[3].get('Task Name','')),re.I)):
+            raise ValueError('Earlier cutover packet differs from the scheduled job.')
     if linked:
         if item.get('_body_dispatch'):
             old = linked[3]
             street_pattern = formats.STREET.replace('TRACE|TRCE','TRACE|TRCE|LP|LOOP') if item.get('_port_dispatch') else formats.STREET
+            if item.get('_verified_pid_light_dispatch'):
+                street_pattern += r'(?:[ \t]+(?:[A-Z](?=[ \t]*(?:,|$))|(?:UNIT|APT|STE|SUITE|BLDG|LOT|#)[ \t]*[\w-]{1,10}))?'
             canonical = lambda value: normalized_address(re.sub(r'\bloop\b','lp',value,flags=re.I)) if item.get('_port_dispatch') else normalized_address(value)
             sites = {canonical(m.group()) for m in re.finditer(
                 street_pattern, str(old.get('Task Name') or ''), re.I)}
@@ -1884,7 +1929,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     else:
         market = item['market']
         if market not in AREA or not item['address']:
-            raise ValueError('Area or job location is missing. Office review required before releasing to techs.')
+            raise ValueError(LOCATION_HOLD)
         if item['type']=='Outage' and formats.resolved_incident(item.get('_incident_check_body', item['body']),
                 ignore_future_conditions=bool(item.get('_verified_pid_light_dispatch'))):
             raise ValueError(LIGHT_RESOLUTION_HOLD)
@@ -2156,7 +2201,7 @@ def capture_email_files(store,token,message,sid,row_id,attachments,key):
     eml_name = 'Email-'+key[:20]+'.eml'
     if eml_name not in names:
         store.attach_file_to_row(sid,row_id,filename=eml_name,mime_type='message/rfc822',data=raw)
-    parts = source_attachments(raw)
+    parts = [] if message.get('_separate_packet') else source_attachments(raw)
     decoded_files = [d for a in attachments if (d:=graph.attachment_bytes(a))] + parts
     zip_errors = []
     expanded = iter_zip_member_files(decoded_files, zip_errors)
@@ -2467,7 +2512,7 @@ def save_intake_delivery(store, db, token, message, item, attachments, key, stat
     # dispatch that was held solely for prospective completion language. The
     # source retry is already bounded, deduplicated, and has no prior job key.
     if recovered_replay:
-        if item.get('_verified_pid_light_dispatch'):
+        if item.get('_verified_pid_light_dispatch') or item.get('_scheduled_cutover'):
             return save_message(store, token, message, item, attachments, key, stats, db=db, retry_db=db)
         return save_message(store, token, message, item, attachments, key, stats, retry_db=db)
     return save_message(store, token, message, item, attachments, key, stats, db=db)
@@ -2559,8 +2604,12 @@ def run(store, db):
                          if (v := vals(ledger, row)).get('Message Key') not in reconciled
                          and morning_light_retry(v, checked_at)}
         holds.update(light_retries)
+        # Recheck current address holds promptly. A later assignment can supply
+        # the area and CRQ for an older packet with the same project ID.
+        current_location = {key for key,fields in holds.items() if not fields.get('Job Key')
+                            and str(fields.get('Detail','')).startswith(LOCATION_HOLD)}
         holds = {key: fields for key, fields in holds.items() if recognition_retry_due(
-            fields, checked_at, delay_minutes=5 if key in scope_recovery_keys
+            fields, checked_at, delay_minutes=5 if key in current_location or key in light_retries or key in scope_recovery_keys
             and is_reply_subject(str(fields.get('Subject') or ''))
             and subject_key(fields['Subject']) in imported_subjects else 30)}
         if holds or prewrite or messages:
@@ -2583,7 +2632,10 @@ def run(store, db):
                     record_intake_state(store, sid, held_key, stats)
                     continue
                 retry_keys.add(held_key)
-            retry_messages.sort(key=lambda message: str(message.get('receivedDateTime') or ''))
+            # A scheduled CRQ may identify a previously unlocated job packet.
+            retry_messages.sort(key=lambda message: (
+                not bool(formats.crq_id(str(message.get('subject') or ''))),
+                str(message.get('receivedDateTime') or '')))
             messages = list(reversed(retry_messages)) + messages
             if prewrite and all(message.get('receivedDateTime') for message in messages):
                 messages.sort(key=lambda message: message['receivedDateTime'], reverse=True)
@@ -2699,6 +2751,11 @@ def run(store, db):
                         phase = 'recognizing job and area'
                         if not reply_job:
                             raise
+                    if not reply_job and item.get('_packets'):
+                        phase='saving job packets'
+                        from intake_packets import save_packets
+                        save_packets(store, db, token, sid, message, key, item['_packets'], stats, imported)
+                        continue
                     phase='saving job and source files'
                     # Do not send late acknowledgments for recovered holds.
                     recovered_replay = key in retry_keys or key in scope_recovery_keys or key in light_retries
