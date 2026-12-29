@@ -21,7 +21,7 @@ def draft(jobkey,title,route):
     import hashlib
     return {'subject':subject,'to':route['to'],'cc':route['cc'],'parent':route['messageId'],'references':list(dict.fromkeys(route.get('references',[])+[route['messageId']]))[-30:],'text':text,'html':body,'eventId':'receipt-'+hashlib.sha256(jobkey.encode()).hexdigest(),'title':title,'jobKey':jobkey}
 
-def finish(store,db,token,jobkey,key,*,expected_route=None):
+def finish(store,db,token,jobkey,key,*,expected_route=None,separate=False):
     initialize(db)
     with db() as c:row=c.execute('SELECT * FROM intake_receipts WHERE job_key=?',(jobkey,)).fetchone()
     if not row or row['message_key']!=key:return None
@@ -46,6 +46,8 @@ def finish(store,db,token,jobkey,key,*,expected_route=None):
         if expected_route is not None and route != expected_route:
             raise ValueError('Receipt routing changed after approval.')
         message=draft(jobkey,str(values.get('Task Name','')),route)
+        if separate:
+            message.update(subject='Job received - '+message['title'],parent='',references=[])
         with db() as c:
             changed=c.execute("UPDATE intake_receipts SET state='DISPATCHING',draft=?,detail='Receipt claimed before transport.' WHERE job_key=? AND state='WAITING_SOURCE'",(json.dumps(message),jobkey)).rowcount
         if changed!=1:return 'ALREADY_CLAIMED'

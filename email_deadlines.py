@@ -22,10 +22,11 @@ def completion_deadline(message, body):
         received = datetime.fromisoformat(str(message.get('receivedDateTime', '')).replace('Z', '+00:00')).astimezone(ZoneInfo('America/New_York')).date()
     except (ValueError, TypeError):
         return {}
-    date_pattern = r'(\d{1,2}/\d{1,2}(?:/\d{4})?|(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:,?\s+20\d{2})?)(?![/\d])'
+    date_pattern = r'(\d{1,2}[./]\d{1,2}[./](?:20\d{2}|\d{2})\b|\d{1,2}/\d{1,2}|(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:,?\s+20\d{2})?)(?![/\d])'
     patterns = [
         r'\b(?:must|needs?\s+to|has\s+to|will\s+need\s+to)\s+be\s+(?:spliced|completed|finished|done)\s+(?:on\s+or\s+before|no\s+later\s+than|by)\s+(?:EOD\s*|end\s+of\s+(?:the\s+)?day\s*)?'+date_pattern,
         r'\b(?:please\s+)?(?:complete|finish|splice)\s+(?:(?:this|the)\s+(?:job|work)\s+)?by\s+(?:EOD\s*|end\s+of\s+(?:the\s+)?day\s*)?'+date_pattern,
+        r'\b(?:this(?:\s+(?:one|job))?\s+(?:is\s+due|has\s+a\s+due\s+date\s+of)|due\s+date\s*(?:is|:))\s*'+date_pattern,
         r'\b(?:completion\s+deadline|new\s+due\s+date|revised\s+due\s+date)\s*(?:is\s*|:|=)\s*'+date_pattern,
     ]
     candidates = {}
@@ -36,12 +37,13 @@ def completion_deadline(message, body):
             tail = text[match.end():].split('\n', 1)[0]
             if re.search(r'\b(?:not|could|would|possibly|tentative|proposed|can we)\b', sentence, re.I) or tail.lstrip().startswith('?'):
                 continue
-            raw = match.group(1)
+            raw = match.group(1).replace('.', '/')
             try:
                 if '/' in raw:
                     parts = list(map(int, raw.split('/')))
                     explicit_year = len(parts) == 3
-                    target = date(parts[2] if explicit_year else received.year, parts[0], parts[1])
+                    year = parts[2] if explicit_year else received.year
+                    target = date(year + 2000 if year < 100 else year, parts[0], parts[1])
                 else:
                     explicit_year = bool(re.search(r'20\d{2}$', raw))
                     target = datetime.strptime(raw.replace(',', '') + ('' if explicit_year else ' '+str(received.year)), '%B %d %Y').date()

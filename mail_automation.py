@@ -378,7 +378,8 @@ def mime_message(draft):
     if draft['cc']:m['Cc']=', '.join(draft['cc'])
     m['Subject']=draft['subject'];m['Date']=formatdate(localtime=False)
     m['Message-ID']='<fdgc-'+draft['eventId']+'@firstdigitalsc.com>'
-    m['In-Reply-To']=draft['parent'];m['References']=' '.join(draft['references'])
+    if draft['parent']:
+        m['In-Reply-To']=draft['parent'];m['References']=' '.join(draft['references'])
     m['Auto-Submitted']='auto-generated';m['X-Auto-Response-Suppress']='All';m['X-FirstDigital-Event']=draft['eventId']
     # Short ASCII IDs avoid RFC 2047 encoding, which breaks Outlook cid matching.
     # Normalize saved drafts too, without changing their selected photo bytes.
