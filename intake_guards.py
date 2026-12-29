@@ -7,6 +7,10 @@ class Withdrawn(ValueError):
     """No new job, dispatch, or acknowledgment for this exact cancelled request."""
 
 
+class GuardReview(ValueError):
+    """Conflicting job evidence needs an office alert even on an existing thread."""
+
+
 def withdrawals(entries):
     import operations_intake as op
     rules=[]
@@ -28,16 +32,65 @@ def withdrawals(entries):
     return tuple(rules)
 
 
-def check_withdrawal(message,item,key):
+def check_withdrawal(message,item,key,*,creating=False):
     import operations_intake as op
     if '_review_target' in item or not message.get('_withdrawn'):
         return
     address=op.normalized_address(item.get('address') or '')
     city=str(item.get('city') or '').partition(',')[0].strip().casefold()
     for pid,street,place,market in message['_withdrawn']:
-        if (str(item.get('pid') or '')==pid and address==street
-                and (not city or city==place) and item.get('market') in ('',None,market)):
+        if address!=street or (city and city!=place) or item.get('market') not in ('',None,market):
+            continue
+        if str(item.get('pid') or '')==pid:
             raise Withdrawn('Previously withdrawn work was received again. Confirm a new authorization before creating a job.')
+        # No PID is not proof of a cancellation or of a new assignment.
+        # A separately numbered incident or cutover is independent work.
+        if (creating and not item.get('pid') and not op.formats.incident_id(item.get('incident_id'))
+                and not op.formats.crq_id(str(item.get('crq_id') or ''))):
+            raise GuardReview('This site had withdrawn work. The new request lacks a project ID. '
+                              'Verify the new assignment before dispatch.')
+
+
+def check_match(target,item,linked):
+    """An identifier may be shared by multiple sites or work phases."""
+    import operations_intake as op
+    if not target:
+        return
+    old=target[3]
+    same_thread=bool(linked and (linked[1],linked[2]['id'])==(target[1],target[2]['id']))
+    title=str(old.get('Task Name') or '')
+    prior=(op.formats.crq_id(str(old.get('Portal CRQ ID') or '')) or op.formats.crq_id(title)
+           or op.formats.crq_id(str(old.get('Notes') or '')))
+    crq=item.get('crq_id')
+    if crq and prior and crq!=prior and not (same_thread and op.may_correct_typed_id(old,item,'crq_id')):
+        raise GuardReview('This job has a different CRQ. Verify the separate maintenance event before linking.')
+    if ((crq or item.get('type')=='CRQ') and old.get('Portal Job Type')=='Standard'
+            and not (prior and crq==prior and same_thread)):
+        raise GuardReview('The matching job is a daytime installation. Verify a separate cutover before linking.')
+    if (not same_thread and old.get('Portal Job Type')=='CRQ' and not crq
+            and item.get('type')=='Standard' and (item.get('pid') or item.get('wo'))):
+        raise GuardReview('A daytime request matches a cutover. Verify the separate installation before linking.')
+    # A field crew can confirm the damage site later in the same incident.
+    # Preserve the completed row and only record its missing incident number.
+    if (same_thread and op.closed_job(target[0],old) and old.get('Portal Job Type')=='Outage'
+            and item.get('type')=='Outage' and op.formats.incident_id(item.get('incident_id'))
+            and not (crq or item.get('pid') or item.get('wo') or item.get('printed_identifiers'))):
+        return
+    # Allow a corroborated plan to correct a typed site on its original chain.
+    # A bare PID or work order must never move a different street onto this job.
+    evidence=item.get('printed_identifiers') or {}
+    if (same_thread and evidence.get('address') and
+            ((evidence.get('pid') and str(evidence['pid'])==str(old.get('Portal Project ID')))
+             or (prior and evidence.get('crq_id')==prior))):
+        return
+    def streets(text):
+        pattern=r'\b'+op.assignments._STREET+r'\b(?:[ \t]+(?:UNIT|APT|STE|SUITE|BLDG|LOT|#)[ \t]*[\w-]{1,10})?'
+        return {op.normalized_address(re.sub(r'\bloop\b','lp',m[0],flags=re.I))
+                for m in re.finditer(pattern,text,re.I)}
+    incoming=streets(str(item.get('address') or ''))
+    existing=streets(title)
+    if incoming and existing and incoming!=existing:
+        raise GuardReview('The same identifier names a different street or unit. Verify the work site before linking.')
 
 
 def phase_matches(found,item,linked):

@@ -33,6 +33,7 @@ import graph_import as graph
 import intake_formats as formats
 import intake_evidence as evidence
 import intake_assignment as assignments
+from intake_guards import GuardReview, check_match
 import email_deadlines
 
 AREA = {'Florence': 2515846899388292, 'Columbia': 8067039099834244}
@@ -1660,7 +1661,7 @@ def locate(store, item, linked=None):
             crqid=item.get('crq_id','');match_crq=bool(crqid and crqid in {str(v.get('Portal CRQ ID','')),formats.crq_id(title),formats.crq_id(str(v.get('Notes','')))})
             same_thread=bool(linked and linked[1]==sid and linked[2]['id']==row['id'])
             if match_crq and item.get('pid') and v.get('Portal Project ID') and item['pid']!=str(v['Portal Project ID']) and not (same_thread and may_correct_typed_id(v,item,'pid')):
-                raise ValueError('CRQ identifier conflicts with the supplied PID.')
+                raise GuardReview('CRQ identifier conflicts with the supplied PID.')
             normalize = lambda text: re.sub(r'[^a-z0-9]','',str(text).lower())
             address = normalized_address(re.sub(r'\bloop\b','lp',item['address'],flags=re.I) if item.get('_port_dispatch') else item['address'])
             # Legacy rows often have a CRQ in the title but no PID column.
@@ -1687,26 +1688,28 @@ def locate(store, item, linked=None):
                 # Preserve completed work and match a retry by its own source.
                 continue
             if address_exists and not city_matches and not match_pid and not match_wo:
-                raise ValueError('This street address already exists with a different city. Review before creating a job.')
+                raise GuardReview('This street address already exists with a different city. Review before creating a job.')
             match_address = address_exists and city_matches
             existing_crq=str(v.get('Portal CRQ ID') or formats.crq_id(title) or formats.crq_id(str(v.get('Notes',''))))
             if match_address and crqid and existing_crq and crqid!=existing_crq and not (same_thread and may_correct_typed_id(v,item,'crq_id')):
-                raise ValueError('This location already has a different CRQ. Review the maintenance event before linking.')
+                raise GuardReview('This location already has a different CRQ. Review the maintenance event before linking.')
             existing_type = str(v.get('Portal Job Type') or ('CRQ' if re.search(r'\bCRQ',title+' '+str(v.get('Notes','')),re.I) else 'Standard'))
             if not same_thread and match_address and (item.get('type')=='Project')!=(existing_type=='Project') and not match_pid and not match_wo:
                 raise ValueError('A project at this location is separate from an existing non-project job. Office review required.')
             if not same_thread and match_address and item.get('type')=='Outage' and existing_type!='Outage' and not match_pid and not match_wo:
                 raise ValueError('An outage at this address may be a separate event from the existing regular/CRQ job. Office review required before attaching or creating.')
             if match_address and item['pid'] and v.get('Portal Project ID') and item['pid']!=str(v['Portal Project ID']) and not (same_thread and may_correct_typed_id(v,item,'pid')):
-                raise ValueError('This address already has a different project ID. Office review required.')
+                raise GuardReview('This address already has a different project ID. Office review required.')
             if match_pid or match_wo or match_address or match_crq or match_incident:
                 found.append((market,sid,row,v))
     if len(found)>1:
         from intake_guards import phase_matches
         found = phase_matches(found, item, linked)
     if len(found)>1:
-        raise ValueError('Multiple existing jobs match this identifier. Review before changing a job.')
-    return found[0] if found else None
+        raise GuardReview('Multiple existing jobs match this identifier. Review before changing a job.')
+    match=found[0] if found else None
+    check_match(match or linked,item,linked)
+    return match
 
 def thread_match(store, message):
     thread = str(message.get('conversationId') or '')
@@ -1724,7 +1727,7 @@ def thread_match(store, message):
             if thread in threads:
                 matches.append((market,sid,row,old))
     if len(matches)>1:
-        raise ValueError('This email chain is linked to multiple jobs. Office review required.')
+        raise GuardReview('This email chain is linked to multiple jobs. Office review required.')
     return matches[0] if matches else None
 
 def subject_key(value):
@@ -1919,7 +1922,10 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
         from intake_coverage import funding_evidence
         if not item.get('_ntp_confirmed') and funding_evidence(message, linked, documents, attachments):
             item['_funding_evidence'] = True
-        item.update(retained_printed_identifiers(linked[3], item))
+        retained=retained_printed_identifiers(linked[3], item)
+        if retained.get('crq_id') and item.get('crq_id') and item['crq_id']!=retained['crq_id']:
+            raise GuardReview('Current CRQ differs from the verified plan. Check the maintenance event before linking.')
+        item.update(retained)
         if allow_body_dispatch and allow_verified_regular and not fillin:
             import intake_escalation
             if intake_escalation.instruction(message, attachments) and intake_escalation.eligible(message, linked):
@@ -1953,6 +1959,19 @@ def original_before_write(token, message):
     return raw
 
 
+def merge_document_review(prior,*notices):
+    """Keep manual lines intact. A retried source must not append the same follow-up twice."""
+    lines=str(prior or '').splitlines()
+    for notice in notices:
+        for line in str(notice or '').splitlines():
+            if line.strip() and line not in lines:
+                lines.append(line)
+    combined='\n'.join(lines)
+    if len(combined)>3900:
+        raise ValueError('Field review notes are full. Preserve the office instructions.')
+    return combined
+
+
 def save_message(store, token, message, item, attachments, key, state, db=None, retry_db=None):
     from intake_direct import authorized
     if (db is not None or retry_db is not None) and '_review_target' not in item and not message.get('_separate_packet') and not authorized(message):
@@ -1974,7 +1993,7 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
                 raise
             item['_source_followup'] = 'Original email retained. Check work files for a linked, missing or unreadable attachment.'
             item['_document_followup'] = ' '.join(filter(None, [item.get('_document_followup'), item['_source_followup']]))
-    if jobtype=='Project' and market!='History' and not closed:
+    if jobtype=='Project' and market!='History' and not closed and not item.get('_suppress_dispatch'):
         try:
             from mail_automation import bridge
             bridge(store,'POST','/fdgc/v1/project-provision',{'jobKey':market.lower()+':'+str(row['id'])})
@@ -1986,11 +2005,17 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
         # retained original NTP/email. A document problem must not suppress dispatch.
         try:
             from field_documents import sync_row
-            sync_row(store,sid,row['id'])
-            write(store,sid,{'Portal Field Document Review':item.get('_document_followup','')},row['id'])
+            result=sync_row(store,sid,row['id'])
+            review=result.get('review','') if isinstance(result,dict) else ''
+            followup=merge_document_review(review,item.get('_document_followup'))
+            write(store,sid,{'Portal Field Document Review':followup},row['id'])
         except Exception:
             try:
-                write(store,sid,{'Portal Field Document Review':'Field-document extraction needs office review. Original source files remain office-only.'},row['id'])
+                sheet=store.get_sheet(sid,force=True)
+                current=vals(sheet,next(r for r in sheet['rows'] if r['id']==row['id']))
+                review=merge_document_review(current.get('Portal Field Document Review'),item.get('_document_followup'),
+                        'Field-document extraction needs office review. Original source files remain office-only.')
+                write(store,sid,{'Portal Field Document Review':review},row['id'])
             except Exception:
                 item['_source_followup'] = 'Original email saved. Field document status could not be confirmed. Check attachments.'
     # The operational sheets intentionally use comments to mark work complete.
@@ -2051,6 +2076,8 @@ def assign_on_call(store, market, values):
 
 def save_job_row(store, message, item, key, state, db, retry_db=None):
     state.pop("acknowledgment",None)
+    if db is not None or retry_db is not None:
+        message=dict(message,_intake_at=now())
     linked = thread_match(store,message)
     found = locate(store,item,linked)
     pending = bool(item.get('_pending_order'))
@@ -2103,15 +2130,15 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                     or str(old.get('City') or '').strip().casefold() != item['city'].casefold()):
                 raise ValueError('Body dispatch site conflicts with the job on this email chain. Office review required.')
         if found and (found[1],found[2]['id'])!=(linked[1],linked[2]['id']):
-            raise ValueError('Reply identifiers conflict with the job linked to this chain. Office review required.')
+            raise GuardReview('Reply identifiers conflict with the job linked to this chain. Office review required.')
         old=linked[3]
         old_incident=formats.incident_id(old.get('Portal Incident ID','')) or formats.incident_id(old.get('Task Name','')) or formats.incident_id(str(old.get('Notes','')).split('\n')[0])
         if item.get('incident_id') and old_incident and item['incident_id']!=old_incident:
-            raise ValueError('This email chain contains a different incident ticket. Office review required before linking separate outages.')
+            raise GuardReview('This email chain contains a different incident ticket. Office review required before linking separate outages.')
         if item['pid'] and old.get('Portal Project ID') and item['pid']!=str(old['Portal Project ID']) and not may_correct_typed_id(old,item,'pid'):
-            raise ValueError('Reply PID differs from this chain’s job. Office review required.')
+            raise GuardReview('Reply PID differs from this chain’s job. Office review required.')
         if item['wo'] and old.get('Portal Work Order') and item['wo']!=str(old['Portal Work Order']) and not may_correct_typed_id(old,item,'wo'):
-            raise ValueError('Reply work order differs from this chain’s job. Office review required.')
+            raise GuardReview('Reply work order differs from this chain’s job. Office review required.')
         found=linked
     if '_greenfield_reply_target' in item and (not found or (found[1], found[2]['id']) != item['_greenfield_reply_target']):
         raise ValueError('The job for this greenfield reply changed before saving. Office review required.')
@@ -2121,26 +2148,33 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         actual = found[0].lower()+':'+str(found[2]['id']) if found else ''
         if actual != item['_review_target']:
             raise ValueError('A matching job changed while you were reviewing. Refresh and select the matching job before saving.')
+    from intake_guards import check_withdrawal
+    check_withdrawal(message, item, key, creating=not found)
     if found:
         market,sid,row,old = found
+        if (old.get('Portal Job Type')=='CRQ' and item.get('planned_date') and not closed_job(market,old)
+                and not is_reply_subject(item.get('subject',''))
+                and formats.newer_source(message.get('receivedDateTime') or now(),old.get('Portal Email Updated At'))):
+            from intake_changes import check_window
+            check_window(message,item)
         from intake_coverage import release_notice
         issue = release_notice(message, old, item, same_thread=bool(linked))
         if issue:
             item['_office_action'] = issue
         if item.get('_ntp_confirmed') and old.get('Portal Work Order') and str(old['Portal Work Order']) != item.get('wo'):
-            raise ValueError('The issued order conflicts with an existing job identifier.')
+            raise GuardReview('The issued order conflicts with an existing job identifier.')
         if not linked:
             # Even an exact WO match must not replace another PID, or vice versa.
             old_pid = str(old.get('Portal Project ID') or '')
             old_wo = str(old.get('Portal Work Order') or '')
             if ((old_pid and item.get('pid') and old_pid != item['pid'])
                     or (old_wo and item.get('wo') and old_wo != item['wo'])):
-                raise ValueError('The issued order conflicts with an existing job identifier.')
+                raise GuardReview('The issued order conflicts with an existing job identifier.')
     else:
         from intake_changes import validate_new
         validate_new(message, item)
-        from intake_guards import check_withdrawal
-        check_withdrawal(message, item, key)
+        from intake_changes import check_window
+        check_window(message, item)
         assignments.validate_new_light_forward(message, item)
         if not pending and assignments.trusted(message) and '_review_target' not in item:
             instruction = assignments.cover_note(message)
@@ -2834,7 +2868,7 @@ def recognition_retry_due(fields, checked_at, *, delay_minutes=30):
         return False
 
 
-def intake_alert_detail(db, token, key, message, detail, *, regular=False, job_key=''):
+def intake_alert_detail(db, token, key, message, detail, *, regular=False, job_key='', review=False):
     origin = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').casefold()
     if not re.fullmatch(r'[^@\s]+@(?:graycliffent|charter|spectrum)\.com', origin):
         return detail
@@ -2843,7 +2877,8 @@ def intake_alert_detail(db, token, key, message, detail, *, regular=False, job_k
         return detail
     if re.match(r'^\s*(?:\[EXTERNAL\]\s*)*RE:', subject, re.I):
         from intake_instructions import is_instruction
-        if not is_instruction(message) and not detail.startswith('Failed while') and not job_key:
+        from intake_changes import is_change
+        if not (review or is_instruction(message) or is_change(message) or detail.startswith('Failed while') or job_key):
             return detail
     try:
         from intake_alerts import notify
@@ -3195,7 +3230,8 @@ def run(store, db, *, monitor_intake=False):
                               'Subject':message.get('subject',''), 'Received At':message.get('receivedDateTime','')}
                     if partial_job:
                         fields.update({'Job Key':partial_job, 'Detail':f'Failed while {phase}. {exc}'})
-                    fields['Detail'] = intake_alert_detail(db, token, key, message, fields['Detail'])
+                    fields['Detail'] = intake_alert_detail(db, token, key, message, fields['Detail'],
+                                                           review=isinstance(exc,GuardReview))
                     if record_intake_state(store,sid,key,stats,**fields):
                         move_intake_message(token, message['id'], failed if partial_job else review, stats)
                     stats['failed' if partial_job else 'ignored'] += 1

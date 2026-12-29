@@ -199,6 +199,7 @@ class Direct(unittest.TestCase):
             with self.subTest(subject=subject):
                 self.assertFalse(direct.candidate(mail(subject,note)))
         self.msg['subject']='RE: outage'
+        self.msg['body']={'content':'Thanks for the update.'}
         self.run_pass()
         self.get.assert_called_once()
         self.save.assert_not_called()

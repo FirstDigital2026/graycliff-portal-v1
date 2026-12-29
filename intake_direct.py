@@ -15,6 +15,7 @@ from urllib.parse import quote, urlencode
 
 import graph_import as graph
 import intake_assignment as assignments
+import intake_direct_updates as updates
 
 SETTING='GRAYCLIFF_DIRECT_INTAKE'
 _VERIFIED=object()
@@ -50,18 +51,22 @@ def authorized(m):
     return m.get('_direct_request') is _VERIFIED
 
 
-def candidate(m):
-    subject=str(m.get('subject') or '')
-    if _REPLY.match(subject) or _PRIVATE.search(subject):
-        return False
-    note=assignments.cover_note(m)
+def safe_content(m):
     content=graph._plain_text(str((m.get('body') or {}).get('content') or ''))
-    # Standard legal footers accompany the coordinator's work packets.
+    # Accept wrapped, quoted standard disclaimers. Sensitive words anywhere
+    # else in the source still exclude the whole packet from ingestion.
+    content=' '.join(re.sub(r'(?m)^[ \t>]+',' ',content).split())
     content=re.sub(r'\bmay contain confidential and/or legally privileged\b','',content,flags=re.I)
     content=re.sub(r'\bmay contain information that is confidential, privileged or otherwise\s+protected from disclosure\b','',content,flags=re.I)
     content=re.sub(r'\bPID for billing\s*[-:#]\s*\d{7,12}\b','',content,flags=re.I)
-    if _PRIVATE.search(content):
+    return not (_PRIVATE.search(content) or _PRIVATE.search(str(m.get('subject') or '')))
+
+
+def candidate(m):
+    subject=str(m.get('subject') or '')
+    if _REPLY.match(subject) or not safe_content(m):
         return False
+    note=assignments.cover_note(m)
     return bool(_WORK.search(subject+' '+note+' '+assignments.current(m)[1][:1200]))
 
 
@@ -69,13 +74,13 @@ def _metadata(token,root,start,end):
     stamp=lambda t:t.strftime('%Y-%m-%dT%H:%M:%SZ')
     query=urlencode({'$filter':f'receivedDateTime ge {stamp(start)} and receivedDateTime lt {stamp(end)}',
                      '$top':'75','$orderby':'receivedDateTime desc',
-                     '$select':'id,receivedDateTime,from,sender,isDraft,internetMessageId,toRecipients,ccRecipients'})
+                     '$select':'id,receivedDateTime,from,sender,isDraft,internetMessageId,conversationId,toRecipients,ccRecipients'})
     for page in graph.message_pages(token,root+'/messages?'+query):
         yield from page
 
 
 def _get(token,root,m,raw=False):
-    query=urlencode({'$select':'id,subject,body,receivedDateTime,from,sender,internetMessageId,conversationId,'
+    query=urlencode({'$select':'id,subject,body,receivedDateTime,sentDateTime,from,sender,internetMessageId,conversationId,'
                                'toRecipients,ccRecipients,isDraft,hasAttachments'})
     return graph._request('GET',root+'/messages/'+quote(m['id'],safe='')+('/$value' if raw else '?'+query),token=token)
 
@@ -157,6 +162,8 @@ def _confirmed_order(item,m,files):
 def prepare(store,token,root,m,withdrawn):
     import operations_intake as op
     import billing_closeout,billing_recaps,kinetic_finance
+    if not candidate(m) or updates.classify(m):
+        raise ValueError('A direct update cannot create a new job.')
     text=graph._plain_text(str((m.get('body') or {}).get('content',''))).replace('*','').replace('\xa0',' ')
     if (re.match(r'^(?:\[external\]\s*)?fw(?:d)?:',str(m.get('subject','')).strip(),re.I)
             and re.search(r'\bperm(?:anent)?[\s-]+repair\b',str(m.get('subject',''))+' '+text,re.I)):
@@ -245,10 +252,112 @@ def _process(store,db,token,sid,root,m,key,stats,withdrawn):
             issue=item.get('_waiting_for') or item.get('_pending_reason')
         if issue:
             detail+=' Office action: '+issue
-            report(db,token,stats,'action:'+key,m.get('subject'),issue,job)
+            report(db,token,stats,'action:'+key,'Check a directly received job',
+                   'Review the verified job and its pending office instructions before dispatch.',job)
         if not op.record_intake_state(store,sid,key,stats,State='Imported',Detail=detail,**{'Job Key':job}):
             raise ValueError('Confirmation unavailable.')
         return True
+
+
+def _alert(db,token,stats,key,m,reason='check',job=''):
+    from intake_monitor import report
+    stats['directAlerts']=stats.get('directAlerts',0)+1
+    try:
+        stamp=_time(m.get('receivedDateTime')).strftime('%Y-%m-%d %H:%M UTC')
+    except (TypeError,ValueError,KeyError):
+        stamp='an unconfirmed time'
+    report(db,token,stats,'direct:'+key,'Check a directly addressed Graycliff request',
+           updates.ACTIONS[reason]+' Check the office mailbox with its owner for mail received at '+stamp+'.',job)
+
+
+def _screen(token,root,owner,start,now,known,db,stats):
+    """Finish every metadata page and screen changes before allowing any job write."""
+    from intake_monitor import report
+    pending=[]
+    for info in _metadata(token,root,start,now):
+        try:
+            if not direct(info,owner):
+                continue
+            stats['directChecked']+=1
+            mid=info.get('internetMessageId')
+            if not mid or not info.get('id'):
+                raise ValueError('Missing direct mail identity.')
+            key=hashlib.sha256(mid.encode()).hexdigest()
+        except (ValueError,TypeError,AttributeError,KeyError):
+            stats['directMetadataErrors']=stats.get('directMetadataErrors',0)+1
+            if stats['directMetadataErrors']==1:
+                report(db,token,stats,'direct-metadata:'+now.date().isoformat(),'Check direct job intake',
+                       'An item in the office mailbox could not be identified. Check the original before dispatch.')
+            if isinstance(info,dict) and info.get('conversationId'):
+                pending.append((info,'','check',updates.scopes(owner,info)))
+            continue
+        if key in known:
+            continue
+        known.add(key)
+        try:
+            m=_get(token,root,info)
+            if (not direct(m,owner) or m.get('internetMessageId')!=mid
+                    or info.get('conversationId') and info['conversationId']!=m.get('conversationId')
+                    or not start<=_time(m.get('receivedDateTime'))<now):
+                raise ValueError('Source changed.')
+            action=updates.classify(m)
+            pending.append((m,key,action,updates.scopes(owner,m)))
+        except Exception:
+            pending.append((info,key,'check',updates.scopes(owner,info)))
+    return pending
+
+
+def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,blocked):
+    import operations_intake as op
+    # Suppression is conservative and never a match for a board update.
+    # A stop can precede its forwarded original. Preserve opaque keys through
+    # later scans, including when the newer control is already marked checked.
+    controls=updates.BLOCK|{'check','conditional'}
+    with db() as c:
+        for _,key,action,scopes in pending:
+            if action in controls:
+                for scope in scopes:
+                    blocked.add(scope)
+                    if action=='conditional':
+                        # An unconfirmed instruction warrants review now. It
+                        # cannot impose a two-day veto on subsequent orders.
+                        continue
+                    c.execute('INSERT OR REPLACE INTO direct_stops(scope,stamp) VALUES (?,?)',
+                              (scope,now.timestamp()))
+    # Process the original request ahead of routine forwards on that thread.
+    for m,key,action,scopes in sorted(pending,key=lambda p:str(p[0].get('receivedDateTime') or '')):
+        if not key:
+            continue
+        try:
+            if action:
+                job=''
+                if (action=='hold' and op.recent_source(m['receivedDateTime'],now)
+                        and not any(other!=key and related & scopes and (reason or
+                                    (candidate(other_mail) and _time(other_mail['receivedDateTime'])>=_time(m['receivedDateTime'])))
+                                    for other_mail,other,reason,related in pending)):
+                    job=updates.hold(store,token,root,m)
+                _alert(db,token,stats,key,m,'held' if job else action,job)
+            elif _time(m['receivedDateTime'])>=end and not (scopes & blocked):
+                # Keep the normal shared-mailbox head start for new work.
+                continue
+            elif candidate(m):
+                if scopes & blocked:
+                    stats['directSuppressed']=stats.get('directSuppressed',0)+1
+                    # A same-batch control already has one office alert.
+                    if not any(reason in controls and related & scopes
+                               for _,_,reason,related in pending):
+                        _alert(db,token,stats,key,m)
+                elif not op.recent_source(m['receivedDateTime'],now):
+                    raise ValueError('A delayed request needs confirmation before dispatch.')
+                elif _process(store,db,token,sid,root,m,key,stats,withdrawn):
+                    stats['directImported']=stats.get('directImported',0)+1
+        except Exception:
+            _alert(db,token,stats,key,m)
+        finally:
+            stats.pop('_saved_job_key',None)
+            stats.pop('acknowledgment',None)
+        with db() as c:
+            c.execute('INSERT OR IGNORE INTO direct_checked VALUES (?,?)',(key,now.timestamp()))
 
 
 def check_direct(store,db,token,sid,stats,withdrawn,*,at=None):
@@ -276,46 +385,12 @@ def check_direct(store,db,token,sid,stats,withdrawn,*,at=None):
             c.execute('CREATE TABLE IF NOT EXISTS direct_checked (key TEXT PRIMARY KEY,stamp REAL)')
             c.execute('DELETE FROM direct_checked WHERE stamp<?',((now-timedelta(days=2)).timestamp(),))
             known.update(r[0] for r in c.execute('SELECT key FROM direct_checked'))
+            c.execute('CREATE TABLE IF NOT EXISTS direct_stops (scope TEXT PRIMARY KEY,stamp REAL)')
+            c.execute('DELETE FROM direct_stops WHERE stamp<?',((now-timedelta(days=2)).timestamp(),))
+            blocked={r[0] for r in c.execute('SELECT scope FROM direct_stops')}
         stats['directChecked']=0
-        for info in _metadata(token,root,start,end):
-            try:
-                if not direct(info,owner):
-                    continue
-                stats['directChecked']+=1
-                mid=info.get('internetMessageId')
-                if not mid or not info.get('id'):
-                    raise ValueError('Missing direct mail identity.')
-                key=hashlib.sha256(mid.encode()).hexdigest()
-            except (ValueError,TypeError,AttributeError,KeyError):
-                stats['directMetadataErrors']=stats.get('directMetadataErrors',0)+1
-                if stats['directMetadataErrors']==1:
-                    report(db,token,stats,'direct-metadata:'+now.date().isoformat(),'Check direct job intake',
-                           'An item in the office mailbox could not be identified. The remaining messages were checked separately.')
-                continue
-            if key in known:
-                continue
-            known.add(key)
-            try:
-                m=_get(token,root,info)
-                if (not direct(m,owner) or m.get('internetMessageId')!=mid
-                        or not start<=_time(m.get('receivedDateTime'))<end):
-                    raise ValueError('Source changed.')
-                if not candidate(m):
-                    pass
-                elif not op.recent_source(m['receivedDateTime'],now):
-                    raise ValueError('A delayed request needs confirmation before dispatch.')
-                elif _process(store,db,token,sid,root,m,key,stats,withdrawn):
-                    stats['directImported']=stats.get('directImported',0)+1
-            except Exception:
-                stats['directAlerts']=stats.get('directAlerts',0)+1
-                report(db,token,stats,'direct:'+key,'Check a directly addressed Graycliff request',
-                       'A possible assignment arrived at '+str(info.get('receivedDateTime',''))+
-                       ' in the office mailbox. Confirm the original and any existing job with the owner before dispatch.')
-            finally:
-                stats.pop('_saved_job_key',None)
-                stats.pop('acknowledgment',None)
-            with db() as c:
-                c.execute('INSERT OR IGNORE INTO direct_checked VALUES (?,?)',(key,now.timestamp()))
+        pending=_screen(token,root,owner,start,now,known,db,stats)
+        _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,blocked)
     except Exception as exc:
         stats['directCheckErrors']=1
         print('Office source check deferred:',type(exc).__name__,getattr(exc.__cause__,'code',0),flush=True)

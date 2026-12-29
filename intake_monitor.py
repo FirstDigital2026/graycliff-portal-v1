@@ -312,10 +312,41 @@ def _assignment_issues(store,db,targets,stats,since,now):
     return problems
 
 
+def _readiness(v,job,title,now,problems):
+    """Flag unresolved, operationally relevant problems without rescheduling work."""
+    from zoneinfo import ZoneInfo
+    if not _norm(v.get('Task Name')) or v.get('Portal Original Job Key'):
+        return
+    review=str(v.get('Portal Field Document Review') or '')
+    warnings=sorted({line.strip() for line in review.splitlines()
+                     if line.strip().startswith(('[Field files] ','Field-document extraction needs office review.'))})
+    if warnings:
+        stamp=hashlib.sha256('\n'.join(warnings).encode()).hexdigest()[:16]
+        problems['field-check:'+job+':'+stamp]=(title,
+            'Some field documents need attention. Check the private originals and the field visibility notes before dispatch.',job)
+    raw=str(v.get('Portal Planned Date') or '').strip()
+    if not raw or not (v.get('Portal CRQ ID') or _norm(v.get('Portal Job Type'))=='crq'
+                       or re.search(r'\bCRQ(?:\d+)?\b',title,re.I)):
+        return
+    local=now.astimezone(ZoneInfo('America/New_York'))
+    try:
+        planned=datetime.strptime(raw,'%Y-%m-%d').date()
+        # Overnight work may legitimately finish the morning after its start.
+        through=local-timedelta(hours=8) if _norm(v.get('Portal Work Shift'))=='night' else local
+        if planned>=through.date():
+            return
+        detail='The planned CRQ window dated '+planned.isoformat()+' has passed.'
+    except ValueError:
+        detail='The planned CRQ date could not be verified.'
+    problems['window-check:'+job+':'+hashlib.sha256(raw.encode()).hexdigest()[:16]]=(title,
+        detail+' Confirm completion or obtain a replacement window before dispatch. No dates or holds were changed.',job)
+
+
 def _boards(store,db,stats,since,now):
     import operations_intake as op
     jobs={}
     holds,unassigned,targets={},{},[]
+    readiness={}
     released=[]
     with db() as c:
         tracked={job:(source,stamp) for job,source,stamp in c.execute('SELECT job,source,released FROM intake_held_sources')}
@@ -332,6 +363,7 @@ def _boards(store,db,stats,since,now):
             title=v.get('Task Name') or market+' job'
             source=str(v.get('Portal Intake Key') or '')
             held=_norm(v.get('Status'))=='on hold'
+            _readiness(v,job,str(title),now,readiness)
             if held and source and tracked.get(job)!=(source,None):
                 with db() as c:
                     c.execute('INSERT OR REPLACE INTO intake_held_sources VALUES (?,?,NULL)',(job,source))
@@ -356,6 +388,9 @@ def _boards(store,db,stats,since,now):
     stats['assignmentWarnings']=len(problems)
     _conditions(db,'assignment',{**unassigned,**problems})
     _conditions(db,'hold',holds)
+    stats['fieldWarnings']=sum(k.startswith('field-check:') for k in readiness)
+    stats['windowWarnings']=len(readiness)-stats['fieldWarnings']
+    _conditions(db,'readiness',readiness)
     with db() as c:
         for job,source,title in released:
             row=c.execute('SELECT state FROM intake_receipts WHERE job_key=? AND message_key=?',(job,source)).fetchone()
@@ -619,7 +654,7 @@ def reconcile(store,db,token,sid,stats,*,at=None):
                 stats['watchChecked']=now.isoformat()
             else:
                 for name in ('watchChecked','rotationWarnings','receiptWarnings','inboundChecked',
-                             'unassignedOutages','undocumentedHolds','missingIntake','unresolvedIntake','sourceCheckErrors','staleClaims',
+                             'unassignedOutages','undocumentedHolds','fieldWarnings','windowWarnings','missingIntake','unresolvedIntake','sourceCheckErrors','staleClaims',
                              'assignmentWarnings','missingReceiptRecords','releasedWarnings','duplicateLedger','duplicateSources',
                              'deliveryReports','officeAlertBounces','unreadableHeaders','linkWarnings','priorArchiveDuplicates','directoryUnavailable','historyUnavailable'):
                     if name in prior:

@@ -1,6 +1,7 @@
 """Extract nonfinancial NTP facts; retain commercial source files for office use."""
 from __future__ import annotations
-import io,json,re,zipfile,hashlib,subprocess,sys,tempfile,os
+import io,json,re,zipfile,hashlib,subprocess,sys,tempfile,os,logging,threading,time
+from contextlib import contextmanager
 from pathlib import PurePath
 from email import policy
 from email.parser import BytesParser
@@ -10,6 +11,13 @@ FACTS_COLUMN='Portal Field Instructions'
 FILES_COLUMN='Portal Field Files'
 REVIEW_COLUMN='Portal Field Document Review'
 POLICY_VERSION='field-v7'
+MAX_CELL=3900
+BOARDS=(2515846899388292,8067039099834244)
+PHOTOS=('.jpg','.jpeg','.png','.webp','.gif','.heic')
+PRIVATE_NAME=re.compile(r'(?<![a-z])(?:NTP|PO|private|pricing|payroll|payout|estimate|quote)(?![a-z])|rate.?card|billing|invoice|remittance|purchase.?order|notice.?to.?proceed',re.I)
+REVIEW_TAG='[Field files] '
+LOG=logging.getLogger(__name__)
+LOCK=threading.RLock()
 FINANCIAL=re.compile(r'\b(?:PO\s*Amount|P\.?O\.?\s*(?:Amount|Value|Total)|Purchase\s*Order\s*Amount|Unit\s*(?:Rate|Price)|(?:Total|Extended)\s*(?:Price|Cost|Amount)|Sub\s*Payout|Emp\s*Payout|Invoice\s*Total)\b|[$£€]\s*\d',re.I)
 NTP=re.compile(r'\b(?:NTP|Notice\s+to\s+Proceed)\b',re.I)
 FACT_KEYS=('prism','workOrder','purchaseOrder','constructionType','coordinator','workOrderDate','estimatedCompletion','vendor','issuedBy','jobName','address','cityStateZip','siteContact','sitePhone','comments','permitNotice')
@@ -165,7 +173,7 @@ def spreadsheet_text(raw):
 
 def classify(name, raw, ntp_source=False):
     ext=PurePath(name).suffix.lower()
-    if NTP.search(name) or re.search(r'(?:rate.?card|billing|invoice|remittance|purchase.?order)',name,re.I):return 'office','NTP or commercial source document'
+    if PRIVATE_NAME.search(name):return 'office','NTP or commercial source document'
     if re.search(r'(?:graycliff-logo|logo-tag|facebook|linkedin|twitter)',name,re.I):return 'office','Email signature graphic'
     if ext in ('.zip','.msg','.eml'):
         if ext=='.eml':
@@ -185,10 +193,9 @@ def classify(name, raw, ntp_source=False):
         except Exception:return 'review','Image could not be checked for NTP or pricing'
         return ('office','NTP or pricing image') if document_is_private(text) else ('field','Nonfinancial image')
     if ext in ('.xlsx','.xlsm','.xls'):
-        if re.search(r'EEID.*SOW',name,re.I):return 'field','Customer engineering scope of work'
         try:text=spreadsheet_text(raw)
         except Exception:return 'review','Spreadsheet could not be checked for NTP or pricing'
-        private=bool(re.search(r'First\s+Digital',text,re.I) and FINANCIAL.search(text))
+        private=document_is_private(text)
         return ('office','First Digital pricing workbook') if private else ('field','Job workbook; upstream project figures are permitted')
     if ext in ('.kml','.kmz'):return 'field','Geographic job map'
     if ext=='.docx':
@@ -199,7 +206,7 @@ def classify(name, raw, ntp_source=False):
                 if item.file_size>5*1024*1024:raise ValueError('Document too large')
                 text=' '.join(ET.fromstring(z.read(item)).itertext())
         except Exception:return 'review','Word document could not be read'
-        private=bool(re.search(r'First\s+Digital',text,re.I) and FINANCIAL.search(text))
+        private=document_is_private(text)
         return ('office','First Digital billing document') if private else ('field','Job instructions or correspondence')
     if ext in ('.sor',):return 'field','Field test file'
     if ext in ('.txt','.csv'):
@@ -207,108 +214,391 @@ def classify(name, raw, ntp_source=False):
         if not document_is_private(text):return 'field','Nonfinancial field text'
     return 'review','Office review required before field release'
 
-def ensure_columns(store,sid):
-    sheet=store.get_sheet(sid);known={c['title'] for c in sheet['columns']};missing=[{'title':n,'type':'TEXT_NUMBER','index':len(known)} for i,n in enumerate((n for n in (FACTS_COLUMN,FILES_COLUMN,REVIEW_COLUMN) if n not in known))]
-    if missing:store.add_columns(sid,missing)
-    return store.get_sheet(sid,force=True)
+def _part(index):
+    return FILES_COLUMN if index==1 else f'{FILES_COLUMN} {index}'
+
+def _extended():
+    return os.getenv('FIELD_POLICY_PARTS_ENABLED')=='1'
+
+def _json(value):
+    return json.dumps(value,separators=(',',':'))
+
+def _object(value):
+    try:parsed=json.loads(value or '{}')
+    except (TypeError,ValueError):return {}
+    return parsed if isinstance(parsed,dict) else {}
+
+def read_policy(values):
+    """Join only declared pages. A damaged page schedules a fresh classification."""
+    first=_object(values.get(FILES_COLUMN))
+    count=first.get('_parts',1)
+    if type(count) is not int or not 1<=count<=100:
+        count=1
+        first.pop('_version',None)
+    for index in range(2,count+1):
+        page=_object(values.get(_part(index)))
+        if not page:first.pop('_version',None)
+        for aid,item in page.items():
+            if not aid.isdecimal() or aid in first:
+                first.pop('_version',None)
+                continue
+            first[aid]=item
+    for aid,item in list(first.items()):
+        if aid.startswith('_'):continue
+        if not aid.isdecimal() or not isinstance(item,dict) or item.get('mode') not in ('office','review','preview','field'):
+            first.pop(aid,None)
+            first.pop('_version',None)
+    return first
+
+def _pack(policy,values,ntp,held=False):
+    """Keep restrictions and existing approvals in the legacy cell first."""
+    primary=_object(values.get(FILES_COLUMN))
+    meta={'_version':POLICY_VERSION}
+    if ntp:meta['_ntp']=True
+    if held:meta['_held']=True
+    entries={aid:{'mode':entry['mode']} for aid,entry in policy.items()}
+    if len(_json({**meta,**entries}))<=MAX_CELL:
+        chunks=[{**meta,**entries}]
+    else:
+        # Reserve the largest possible part-count header before filling page 1.
+        chunks=[dict(meta,_parts=100)]
+        def priority(aid):
+            return (entries[aid]['mode'] not in ('office','review'),aid not in primary)
+        used=len(_json(chunks[0]))
+        for aid in sorted(entries,key=priority):
+            cost=len(_json({aid:entries[aid]}))-1
+            if used+cost>MAX_CELL:
+                if entries[aid]['mode'] in ('office','review') and not _extended():
+                    raise ValueError('Private restrictions would exceed the primary visibility cell.')
+                if len(chunks)>=100:raise ValueError('Too many field document pages.')
+                chunks.append({})
+                used=2
+            chunks[-1][aid]=entries[aid]
+            used+=cost
+        chunks[0]['_parts']=len(chunks)
+    update={_part(i):_json(chunk) for i,chunk in enumerate(chunks,1)}
+    for key,value in values.items():
+        if value and re.fullmatch(re.escape(FILES_COLUMN)+r' (?:[2-9]|[1-9]\d|100)',str(key)) and key not in update:
+            update[key]=''
+    return update,len(chunks),sum(map(len,chunks[1:]))
+
+def _row(sheet,rid):
+    cols={int(c['id']):c['title'] for c in sheet['columns']}
+    row=next((r for r in sheet['rows'] if int(r['id'])==int(rid)),None)
+    if row is None:raise ValueError('Operational row was removed.')
+    values={cols.get(int(c['columnId'])):c.get('value','') for c in row['cells']}
+    if 'Task Name' in cols.values():values.setdefault('Task Name','')
+    return row,values
+
+def _protected(values):
+    status=str(values.get('Status') or '').strip().casefold()
+    if not str(values.get('Task Name',values.get('Portal Work Order')) or '').strip():return True
+    return bool(str(values.get('Archived') or '').casefold() not in ('','false','no','0')
+                or values.get('Portal Original Job Key') or values.get('Portal Billing Status')=='Submitted'
+                or re.search(r'\b(?:archived?|history|completed?|billed|cancel\w*|closed|deleted|duplicate)\b',status))
+
+def _held(values):
+    status=str(values.get('Status') or '').strip().casefold()
+    return status in ('on hold','held','hold') or (
+        status in ('','available') and bool(re.search(r'pending|postponed|not ready',
+            str(values.get('Due Date') or '')+' '+str(values.get('Notes') or ''),re.I)))
+
+def _review(values,notice=''):
+    """Preserve unrelated source-file follow-up and manual office instructions."""
+    prior=str(values.get(REVIEW_COLUMN) or '')
+    lines=[line for line in prior.splitlines() if not line.startswith(REVIEW_TAG) and
+           line!='Field-document extraction needs office review. Original source files remain office-only.']
+    if notice:lines.append(REVIEW_TAG+notice)
+    return '\n'.join(lines)
+
+def ensure_columns(store,sid,parts=1):
+    sheet=store.get_sheet(sid,force=True)
+    known={c['title'] for c in sheet['columns']}
+    required=[FACTS_COLUMN,FILES_COLUMN,REVIEW_COLUMN]+[_part(i) for i in range(2,parts+1)]
+    missing=[{'title':name,'type':'TEXT_NUMBER','index':len(known)} for name in required if name not in known]
+    if missing:
+        store.add_columns(sid,missing)
+        sheet=store.get_sheet(sid,force=True)
+        if set(required)-{c['title'] for c in sheet['columns']}:
+            raise ValueError('Field document columns could not be verified.')
+    return sheet
+
+@contextmanager
+def _locked():
+    with LOCK:
+        if os.name=='nt':
+            yield
+            return
+        import fcntl
+        with open(os.path.join(tempfile.gettempdir(),'graycliff-field-review.lock'),'a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            yield
 
 def sync_row(store,sid,rid,force=False):
-    from pathlib import Path
-    import fcntl
-    with open(Path(tempfile.gettempdir())/'graycliff-field-review.lock','a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    with _locked():
         return _sync_row(store,sid,rid,force)
 
-def _sync_row(store,sid,rid,force=False):
-    sheet=ensure_columns(store,sid);cols={int(c['id']):c['title'] for c in sheet['columns']};row=next(r for r in sheet['rows'] if int(r['id'])==int(rid));values={cols.get(int(c['columnId'])):c.get('value','') for c in row['cells']}
-    from intake_tracking import office_hold
-    if office_hold(values):
-        return {'facts':0,'files':0,'officeOnly':len(row.get('attachments',[]))}
-    try:old=json.loads(values.get(FILES_COLUMN) or '{}')
-    except (ValueError,TypeError):old={}
-    try:facts=json.loads(values.get(FACTS_COLUMN) or '{}')
-    except (ValueError,TypeError):facts={}
-    if force or old.get('_version')!=POLICY_VERSION:old={}
-    files=sorted(store.list_row_attachments(sid,rid),key=lambda a:(a.get('createdAt',''),str(a['id'])));payloads={};is_ntp=bool(values.get('Portal NTP Due Date') or values.get('Portal Work Order') or facts.get('workOrder') or facts.get('prism'))
-    # NTP source is established before assigning any imported pictures to the field.
-    for a in files:
-        if a['name'].lower().endswith('.eml') and str(a['id']) not in old:
-            raw,_,_=store.download_attachment(sid,a['id']);payloads[str(a['id'])]=raw
-            is_ntp=is_ntp or bool(NTP.search(email_text(raw)))
-    policy_map={};extracted=[]
+def refresh_job_documents(store,sid,rid,*,expected_title,allow_held=False,force=False):
+    """Refresh one confirmed operational job only. Held jobs get no new uploads or facts."""
+    if int(sid) not in BOARDS or not str(expected_title or '').strip():
+        raise ValueError('An active board and an exact job title are required.')
+    with _locked():
+        return _sync_row(store,int(sid),int(rid),force,expected_title=expected_title,allow_held=allow_held)
+
+def _same_job(before,after):
+    return not _protected(after) and all(before.get(key,'')==after.get(key,'') for key in
+               ('Task Name','Portal Intake Key','Status','Portal Work Order','Portal NTP Due Date',
+                'Notes','Due Date','Work Order Number',FACTS_COLUMN,FILES_COLUMN,REVIEW_COLUMN)) and all(
+                before.get(key,'')==after.get(key,'') for key in set(before)|set(after)
+                if str(key).startswith(FILES_COLUMN+' '))
+
+def _source_mode(name,raw,is_ntp):
+    """A technical-looking name cannot override pricing or NTP content."""
+    if not name.strip():return 'office','Unnamed file requires office review'
+    ext=PurePath(name).suffix.lower()
+    if ext=='.pdf' and not PRIVATE_NAME.search(name):
+        text=pdf_text(raw)
+        if not text.strip():
+            try:text=scan_text(raw,pdf=True)
+            except Exception:return 'review','Unreadable PDF'
+        if not text.strip():return 'review','Unreadable PDF'
+        if document_is_private(text):return 'office','Original NTP or financial document'
+        if re.search(r'First\s+Digital',text,re.I) and re.search(r'\b(?:Invoice|Billing|Payroll)\b',text,re.I):
+            return 'office','Private billing document'
+        return 'field','Technical job document'
+    return classify(name,raw,is_ntp)
+
+def _sync_row(store,sid,rid,force=False,*,expected_title=None,allow_held=False):
+    row,values=_row(store.get_sheet(sid,force=True),rid)
+    held=_held(values)
+    if expected_title is not None and (values.get('Task Name')!=expected_title or _protected(values)
+                                       or held and not allow_held):
+        raise ValueError('Job title, board status or hold did not match the requested refresh.')
+    if _protected(values) or held and not (allow_held and expected_title):
+        return {'facts':0,'files':0,'officeOnly':len(row.get('attachments',[])),
+                'review':values.get(REVIEW_COLUMN) or '','skipped':True}
+    old=read_policy(values)
+    facts=_object(values.get(FACTS_COLUMN))
+    released=bool(old.get('_held') and not held)
+    retry_copy=not held and any(line.startswith(REVIEW_TAG) and 'NTP copy unavailable.' in line
+                                for line in str(values.get(REVIEW_COLUMN) or '').splitlines())
+    cached=not force and not released and old.get('_version')==POLICY_VERSION
+    files=sorted(store.list_row_attachments(sid,rid),key=lambda a:(a.get('createdAt') or '',str(a['id'])))
+    ids={str(a['id']) for a in files}
+    if len(ids)!=len(files) or not {str(a['id']) for a in row.get('attachments',[])}.issubset(ids):
+        raise ValueError('Attachment list incomplete. Retry the review.')
+    is_ntp=bool(values.get('Portal NTP Due Date') or values.get('Portal Work Order') or
+                values.get('Work Order Number') or facts.get('workOrder') or facts.get('prism')
+                or old.get('_ntp') or re.search(r'(?<![a-z])NTP(?![a-z])|PO\s*Amount',str(values.get('Notes') or ''),re.I)
+                or any(NTP.search(str(a.get('name') or '')) for a in files))
+    # Check original messages first, retaining only their bounded text between files.
+    email_bodies={}
     for a in files:
         aid=str(a['id'])
-        if aid in old and old[aid].get('mode')!='review':
-            policy_map[aid]=old[aid];continue
-        ext=PurePath(a['name']).suffix.lower()
-        raw=payloads.get(aid)
-        if raw is None and (is_ntp or ext not in ('.jpg','.jpeg','.png','.webp','.gif','.heic','.sor')):
+        if not str(a.get('name') or '').lower().endswith('.eml'):continue
+        if cached and old.get(aid,{}).get('mode') in ('office','preview') and '_ntp' in old:continue
+        try:
             raw,_,_=store.download_attachment(sid,a['id'])
-        prepared=False
-        if ext=='.pdf' and NTP.search(a['name']) and not re.search(r'rate.?card|billing|invoice|remittance',a['name'],re.I):
+            body=email_text(raw)
+            if not body.strip():raise ValueError('Unreadable email')
+            private=bool(NTP.search(body) or FINANCIAL.search(body))
+            is_ntp=is_ntp or private
+            email_bodies[aid]=(safe_text(body),not private)
+            del raw,body
+        except Exception:
+            # Unknown original context also requires checking accompanying photos.
+            is_ntp=True
+    policy_map={}
+    extracted={}
+    warnings=[]
+    digests={m[1] for a in files if (m:=re.search(r'-([0-9a-f]{10})\.pdf$',str(a.get('name') or ''),re.I))}
+    for a in files:
+        aid=str(a['id'])
+        name=str(a.get('name') or '')
+        ext=PurePath(name).suffix.lower()
+        previous=old.get(aid,{}).get('mode')
+        needs_copy=retry_copy and ext=='.pdf' and NTP.search(name)
+        if previous=='office' and (held or not (force or released or needs_copy)):
+            policy_map[aid]={'mode':'office'}
+            continue
+        if cached and previous in ('field','preview') and not PRIVATE_NAME.search(name) and not (
+                ext in PHOTOS and is_ntp and not old.get('_ntp')):
+            policy_map[aid]={'mode':previous}
+            continue
+        raw=b''
+        if ext=='.eml' and aid not in email_bodies:
+            mode='review'
+        elif ext=='.eml':
+            body,preview=email_bodies[aid]
+            mode='preview' if preview and not PRIVATE_NAME.search(name) else 'office'
+            if body and not held and not PRIVATE_NAME.search(name):
+                prior=str(facts.get('comments') or '')
+                if body not in prior:facts['comments']=(prior+'\n'+body).strip()[:2500]
+        elif not name.strip() or a.get('attachmentType','FILE')!='FILE':
+            mode='review'
+        elif ext=='.pdf' and NTP.search(name) and not PRIVATE_NAME.search(NTP.sub('',name)):
+            mode='office'
+            if not held:
+                try:
+                    from field_pdf import prepare
+                    raw,_,_=store.download_attachment(sid,a['id'])
+                    clean,_=prepare(raw)
+                    if not clean:raise ValueError('Empty field work order')
+                    copy='Field-Work-Order-'+normalize_id(values.get('Portal Work Order') or rid)+'-'+hashlib.sha256(raw).hexdigest()[:10]+'.pdf'
+                    extracted[copy]=clean
+                except Exception:
+                    warnings.append('NTP copy unavailable. Check the original privately.')
+        elif PRIVATE_NAME.search(name) or ext in ('.msg','.zip') and held:
+            mode='office'
+        else:
             try:
-                from field_pdf import prepare
-                clean,redactions=prepare(raw or b'')
-                mode,reason='office','Original NTP retained privately; pricing-free field work order created'
-                extracted.append(('Work-Order-'+normalize_id(values.get('Portal Work Order') or rid)+'-'+hashlib.sha256(raw or b'').hexdigest()[:10]+'.pdf',clean))
-                prepared=True
+                if ext not in (*PHOTOS,'.sor') or is_ntp:
+                    raw,_,_=store.download_attachment(sid,a['id'])
+                    if not raw:raise ValueError('Empty document')
+                mode,_=_source_mode(name,raw,is_ntp)
             except Exception:
-                mode,reason='review','PDF needs office review before field release'
-                prepared=True
-        if not prepared:mode,reason=classify(a['name'],raw or b'',is_ntp)
-        policy_map[aid]={'mode':mode,'reason':reason}
-        if ext=='.eml':
-            instructions=safe_text(email_text(raw or b''))
-            if instructions:
-                prior=facts.get('comments','')
-                facts['comments']=(prior+'\n'+instructions if prior and prior not in instructions else instructions)[:2500]
-        source_documents=documents(raw or b'',a['name']) if ext=='.zip' or NTP.search(a['name']) or reason.startswith('Original NTP') else []
-        for name,text,data in source_documents:
-            found=ntp_facts(text,normalize_id(values.get('Portal Work Order')))
-            if found:facts.update(found)
-            if ext=='.zip' and classify(name,data,is_ntp)[0]=='field':extracted.append((name,data))
-    existing_names={a['name'] for a in files};released_names=set()
-    for name,data in extracted:
-        safe=('Field-'+PurePath(name).stem+'.pdf') if name.startswith('Work-Order-') else ('Field-'+PurePath(name).stem[:80]+'-'+hashlib.sha256(data).hexdigest()[:10]+'.pdf')
-        released_names.add(safe)
-        if safe not in existing_names:
-            store.attach_file_to_row(sid,rid,filename=safe,mime_type='application/pdf',data=data);existing_names.add(safe)
+                mode='review'
+        if previous=='office':mode='office'
+        policy_map[aid]={'mode':mode}
+        if held or not raw:continue
+        if ext=='.zip' or ext=='.pdf' and mode=='office' and NTP.search(name):
+            for member,text,data in documents(raw,name):
+                found=ntp_facts(text,normalize_id(values.get('Portal Work Order')))
+                if found:facts.update(found)
+                if ext!='.zip' or document_is_private(text) or classify(member,data,is_ntp)[0]!='field':continue
+                digest=hashlib.sha256(data).hexdigest()[:10]
+                if digest in digests:continue
+                safe='Field-'+PurePath(member).stem[:80]+'-'+digest+'.pdf'
+                extracted[safe]=data
+                digests.add(digest)
     if extracted:
+        # Never approve an attachment solely by a matching filename.
+        if not _same_job(values,_row(store.get_sheet(sid,force=True),rid)[1]):
+            raise ValueError('Job changed before preparing field copies.')
+        existing={a.get('name') for a in files}
+        for name,data in extracted.items():
+            if name not in existing:
+                store.attach_file_to_row(sid,rid,filename=name,mime_type='application/pdf',data=data)
+        confirmed=set()
         for a in store.list_row_attachments(sid,rid):
-            if a['name'] in released_names:policy_map[str(a['id'])]={'mode':'field','reason':'Pricing-free field work order or technical document'}
+            aid=str(a['id'])
+            name=a.get('name')
+            if name not in extracted:continue
+            raw,_,_=store.download_attachment(sid,a['id'])
+            if raw!=extracted[name] or old.get(aid,{}).get('mode')=='office':
+                policy_map[aid]={'mode':'office'}
+                warnings.append('A generated document needs verification.')
+                continue
+            policy_map[aid]={'mode':'field'}
+            confirmed.add(name)
+        if confirmed!=set(extracted):warnings.append('A field copy could not be confirmed.')
     facts={k:safe_text(v) for k,v in facts.items() if k in FACT_KEYS and v and not FINANCIAL.search(str(v))}
-    compact_policy={aid:{'mode':entry['mode']} for aid,entry in policy_map.items()}
-    compact_policy['_version']=POLICY_VERSION
-    update={FACTS_COLUMN:json.dumps(facts,separators=(',',':')),FILES_COLUMN:json.dumps(compact_policy,separators=(',',':')),REVIEW_COLUMN:''}
-    # Smartsheet TEXT_NUMBER cells allow 4,000 characters. No policy is truncated.
-    if any(len(v)>3900 for v in update.values()):raise ValueError('Field-document metadata needs office review; no partial policy was saved.')
-    store.update_row(sid,rid,update)
-    return {'facts':len(facts),'files':len(policy_map),'officeOnly':sum(p['mode'] in ('office','review') for p in policy_map.values())}
+    update,parts,overflow=_pack(policy_map,values,is_ntp,held)
+    if not held:
+        if len(_json(facts))<=MAX_CELL:
+            update[FACTS_COLUMN]=_json(facts)
+        else:
+            warnings.append('Field instructions exceed the cell limit. Check the retained original.')
+    pending=sum(entry['mode']=='review' for entry in policy_map.values())
+    if pending:warnings.append(f'{pending} attachment(s) need review before release.')
+    if overflow and not _extended():
+        warnings.append(f'{overflow} additional file(s) require the extended portal reader.')
+    review=_review(values,' '.join(dict.fromkeys(warnings)))
+    if len(review)>MAX_CELL:raise ValueError('Review notes too long. Retained office notes unchanged.')
+    update[REVIEW_COLUMN]=review
+    # Recheck the hold, identity and manual edits after any long download or OCR.
+    current_row,current=_row(ensure_columns(store,sid,parts),rid)
+    if not _same_job(values,current):raise ValueError('Job changed during document review. Retry the row.')
+    if any(str(a['id']) not in policy_map for a in current_row.get('attachments',[])):
+        raise ValueError('An attachment arrived during review. Retry the row.')
+    if any(len(value)>MAX_CELL for value in update.values()):
+        raise ValueError('Oversized field document metadata.')
+    if any(current.get(key,'')!=value for key,value in update.items()):
+        store.update_row(sid,rid,update)
+    return {'facts':len(facts),'files':len(policy_map),'parts':parts,'overflow':overflow,
+            'officeOnly':sum(p['mode'] in ('office','review') for p in policy_map.values()),
+            'pending':pending,'review':review}
+
+def _backfill_priority(store,sid,row,values):
+    if _protected(values) or _held(values):return None
+    policy=read_policy(values)
+    attachments=row.get('attachments') or []
+    if len(attachments)>=100:
+        # An embedded row can itself expose only the first page.
+        attachments=store.list_row_attachments(sid,row['id'])
+    ids={str(a['id']) for a in attachments}
+    missing=ids-{key for key in policy if key.isdecimal()}
+    needs_review=any(isinstance(v,dict) and v.get('mode')=='review' for v in policy.values())
+    review=str(values.get(REVIEW_COLUMN) or '')
+    if missing:
+        return 0 if (values.get('Portal Job Type')=='CRQ' or values.get('Portal CRQ ID')
+                     or re.search(r'\bCRQ',str(values.get('Task Name') or ''),re.I)) else 1
+    if policy.get('_held'):return 1
+    if policy.get('_version')!=POLICY_VERSION:return 2
+    if not policy.get('_ntp') and (values.get('Portal Work Order') or values.get('Portal NTP Due Date')
+            or values.get('Work Order Number')) and any(
+            PurePath(str(a.get('name') or '')).suffix.lower() in PHOTOS for a in attachments):return 1
+    if needs_review or REVIEW_TAG+'Retry' in review or 'NTP copy unavailable.' in review or (
+            'extended portal reader' in review and _extended()):return 3
+    return None
+
+def _report_failure(store,sid,rid,values):
+    try:
+        current=_row(store.get_sheet(sid,force=True),rid)[1]
+        if not _same_job(values,current) or _held(current):return
+        review=_review(current,'Retry needed. Attachment visibility could not be verified.')
+        if review!=current.get(REVIEW_COLUMN) and len(review)<=MAX_CELL:
+            store.update_row(sid,rid,{REVIEW_COLUMN:review})
+    except Exception:
+        LOG.warning('Could not record field review warning for row %s',rid)
 
 def backfill(store,limit=1):
-    """Migrate existing operational rows durably in small, retryable batches."""
-    done=0
-    for sid in (2515846899388292,8067039099834244):
-        sheet=store.get_sheet(sid,force=True)
+    """Age candidates on both boards. A stuck review cannot consume every run."""
+    if limit<1:return 0
+    queue=vars(store).setdefault('_field_pending',{})
+    candidates=[]
+    now=time.monotonic()
+    seen=set()
+    for sid in BOARDS:
+        try:sheet=store.get_sheet(sid,force=True)
+        except Exception:
+            LOG.warning('Field visibility board unavailable: %s',sid)
+            continue
         cols={int(c['id']):c['title'] for c in sheet['columns']}
-        def priority(row):
-            v={cols.get(int(c['columnId'])):c.get('value','') for c in row['cells']}
-            return (str(v.get('Status','')).lower() in ('billed','canceled','cancelled','closed','complete'), '7061750' not in str(v))
-        for row in sorted(sheet['rows'],key=priority):
-            values={cols.get(int(c['columnId'])):c.get('value','') for c in row['cells']}
-            from intake_tracking import office_hold
-            if office_hold(values):continue
-            try:policy=json.loads(values.get(FILES_COLUMN) or '{}')
-            except (ValueError,TypeError):policy={}
-            attachment_ids={str(a['id']) for a in row.get('attachments',[])}
-            needs_review=any(isinstance(p,dict) and p.get('mode')=='review' for p in policy.values())
-            if policy.get('_version')==POLICY_VERSION and attachment_ids.issubset(policy) and not needs_review:continue
-            try:sync_row(store,sid,row['id'])
+        for row in sheet['rows']:
+            rid=row.get('id')
+            if not rid:continue
+            key=(sid,rid)
+            values={cols.get(int(c['columnId'])):c.get('value','') for c in row.get('cells',[])}
+            values.setdefault('Task Name','')
+            try:
+                priority=_backfill_priority(store,sid,row,values)
             except Exception:
-                import logging
-                logging.getLogger(__name__).exception('Field document migration failed for row %s',row['id'])
+                LOG.warning('Field file listing unavailable for row %s',rid)
+                _report_failure(store,sid,rid,values)
+                continue
+            if priority is None:continue
+            seen.add(key)
+            first,retry_at,prior=queue.setdefault(key,(now,0,priority))
+            if retry_at>now and priority>=prior:continue
+            # Each two-minute wait improves the row's priority. Failed rows
+            # return at the back after a cooldown, never at the front.
+            candidates.append((first+priority*120,first,sid,rid,values,priority))
+    for key in set(queue)-seen:queue.pop(key,None)
+    done=attempts=0
+    for _,_,sid,rid,values,priority in sorted(candidates,key=lambda entry:entry[:2]):
+        attempts+=1
+        queue.pop((sid,rid),None)
+        try:
+            result=sync_row(store,sid,rid)
+            if isinstance(result,dict) and (result.get('pending') or 'NTP copy unavailable.' in result.get('review','')):
+                queue[(sid,rid)]=(now,now+1800,3)
             done+=1
-            if done>=limit:return done
+        except Exception:
+            queue[(sid,rid)]=(now,now+300,priority)
+            LOG.warning('Field document migration failed for row %s',rid)
+            _report_failure(store,sid,rid,values)
+        if done>=limit or attempts>=limit+2:break
     return done
 
 def install(app,store):

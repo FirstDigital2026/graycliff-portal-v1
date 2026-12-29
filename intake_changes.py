@@ -15,10 +15,15 @@ class PassiveReply(ValueError):
 
 _REPLY = re.compile(r'^\s*(?:\[EXTERNAL\]\s*)*RE:', re.I)
 _HOLD = re.compile(
-    r"\b(?:hold off (?:on |doing )?(?:this|that|the) (?:one|job|project|work|order|dispatch)"
+    r"\b(?:hold (?:off )?(?:on |doing )?(?:this|that|the) (?:one|job|project|work|order|dispatch)"
+    r"|^(?:please )?(?:hold(?: this)?|put on hold|on hold)(?=[.!?,]|$)"
+    r"|hold off(?: for now| on dispatch(?:ing)?| on (?:sending|rolling) (?:a |the )?(?:crew|truck|splicer))?(?=[.!?,]|$)"
+    r"|(?:put|place|keep) (?:this|that|the|it)(?: (?:one|job|project|work|order|dispatch|request))? on hold"
     r"|(?:please )?(?:hold|pause|stop) (?:work on )?(?:this|the) (?:one|job|project|work|order|dispatch)"
-    r"|(?:this (?:job|one)|the job|this) (?:is|has been put) (?:now )?on hold"
+    r"|(?:this (?:job|one)|the job|this|it) (?:is|has been(?: put| placed)?) (?:now )?on hold"
+    r"|(?:do not|don't) (?:send|roll|schedule) (?:out )?(?:(?:a|an|your|the|any) )?(?:fiber )?(?:crews?|trucks?|splicers?|technicians?|techs?|anyone|anybody)"
     r"|(?:do not|don't) (?:dispatch|start|proceed|work on this))\b",re.I)
+_RELEASE = re.compile(r"\b(?:hold (?:is |has been )?(?:lifted|released)|(?:take|remove) (?:this|it|the job) (?:off|from) hold)\b",re.I)
 _READY = re.compile(
     r"\b(?:ready (?:for splicing|to (?:splice|be spliced))|(?:the )?permit (?:is |has been )?(?:now )?approved"
     r"|(?:the )?(?:fiber|cable) (?:is|has been) (?:now )?(?:in place|installed|pulled)|hold (?:is |has been )?lifted"
@@ -33,6 +38,9 @@ _SCHEDULE = re.compile(
     r"(?:rescheduled|moved|changed) to|confirmed for)\s*:?\s*"
     r"(?P<date>\d{1,2}[./]\d{1,2}[./](?:20\d{2}|\d{2}))\b",re.I)
 _TICKET = re.compile(r'\bCRQ\s*[-#:]?\s*(\d{6,15})\b',re.I)
+_RESCHEDULE = re.compile(
+    r'\b(?:reschedul\w*|postpon\w*|(?:move|change|delay|push back) (?:this |the )?(?:crq|window|cut ?over)'
+    r'|(?:window|cut ?over|crq) (?:is |was |has been )?(?:moved|changed|delayed|pushed back|tentative|pending))\b',re.I)
 _PASSIVE = re.compile(
     r"^(?:good job(?: guys| team)?|great job(?: guys| team)?|awesome(?: thank you)?|waiting for one|"
     r"i requested one earlier[., ]+i(?: will|'ll) ask again|received|copy that|acknowledged|"
@@ -51,15 +59,46 @@ def _hold_reference(fields,message,stamp):
     keys=('Portal Intake Key','Task Name','City','Portal Project ID','Portal Work Order',
           'Portal Job Type','Portal CRQ ID','Due Date','Portal NTP Due Date',
           'Portal Email Due Date','Portal Office Due Date','Portal Job Type Audit',
-          'Portal Planning Audit','Portal Planned Date','Portal Work Shift')
+          'Portal Planning Audit','Portal Planned Date','Portal Work Shift','Notes',
+          'Portal Printed Identifiers','Portal Incident ID','Portal Email Threads')
     sender=message['from']['emailAddress']['address'].strip().lower()
     context=[sender,message.get('conversationId'),stamp]+[str(fields.get(k) or '') for k in keys]
     return _HOLD_WAITING+' Hold reference '+hashlib.sha256(json.dumps(context).encode()).hexdigest()[:20]+'.'
 
 
+def _effective_time(message):
+    """Use actual processing time for delayed deliveries, receipt time for historical replay."""
+    stamps=[message['receivedDateTime']]
+    if message.get('_intake_at'):
+        stamps.append(message['_intake_at'])
+    dates=[datetime.fromisoformat(str(t).replace('Z','+00:00')) for t in stamps]
+    if any(not d.tzinfo for d in dates):
+        raise ValueError('Missing time zone.')
+    return max(dates).astimezone(ZoneInfo('America/New_York'))
+
+
+def check_window(message,item):
+    """A stale or tentative appointment cannot create or replace a live work window."""
+    from intake_guards import GuardReview
+    if item.get('type')!='CRQ' or '_review_target' in item:
+        return
+    planned=item.get('planned_date')
+    note=_direct(message)
+    if planned and message.get('_intake_at'):
+        try:
+            if datetime.fromisoformat(str(planned)).date()<_effective_time(message).date():
+                raise ValueError('Expired appointment')
+        except (ValueError,TypeError,KeyError):
+            raise GuardReview('The cutover date is missing or past. Verify a current window before dispatch.') from None
+    if (_trusted(message) and ((_RESCHEDULE.search(note) and not planned)
+            or (_UNCERTAIN.search(note) and re.search(r'\b(?:crq|cut ?over|window|reschedul\w*)\b',note,re.I)))):
+        raise GuardReview('Schedule change without a confirmed window. Verify the cutover before dispatch.')
+
+
 def _explicit_clearance(message,old,item,values,note):
     if (old.get('Portal Hold Reason')!=_HOLD_REASON or not old.get('Portal Email Updated At')
             or old.get('Portal Hold Waiting')!=_hold_reference(old,message,old['Portal Email Updated At'])
+            or message.get('_direct_request') or _untrimmed(message)!=note
             or not re.fullmatch(r'(?:the |this )?hold (?:is |has been )?(?:lifted|released)[.,! ]+'
                                 r'(?:please |you (?:can|may) )?(?:now )?(?:proceed|start work)'
                                 r'(?: (?:with|on) this job)?[.!]?',note,re.I)
@@ -69,8 +108,7 @@ def _explicit_clearance(message,old,item,values,note):
                         'Portal Planned Date','Portal Field Document Review','Portal Job Type Audit'))):
         return False
     try:
-        received=datetime.fromisoformat(message['receivedDateTime'].replace('Z','+00:00')).astimezone(
-            ZoneInfo('America/New_York')).date()
+        received=_effective_time(message).date()
         if not old.get('Due Date') or datetime.fromisoformat(str(old['Due Date'])).date()<received:
             return False
     except (ValueError,TypeError,KeyError):
@@ -78,19 +116,39 @@ def _explicit_clearance(message,old,item,values,note):
     return _hold_reference({**old,**values},message,old['Portal Email Updated At'])==old['Portal Hold Waiting']
 
 
-def _direct(message):
+def _top(message):
     raw = str((message.get('body') or {}).get('content') or '')
-    top = re.split(r'(?i)<div\b[^>]*\bid=["\x27]?(?:x_)?divRplyFwdMsg\b|'
-                   r'<div\b[^>]*\bclass=["\x27](?:yahoo_quoted|moz-cite-prefix)\b',raw,maxsplit=1)[0]
-    current = assignments.cover_note(dict(message,body={'content':top}))
+    return re.split(r'(?i)<div\b[^>]*\bid=["\x27]?(?:x_)?divRplyFwdMsg\b|<blockquote\b|'
+                    r'<div\b[^>]*\bclass=["\x27](?:gmail_quote|yahoo_quoted|moz-cite-prefix)\b',raw,maxsplit=1)[0]
+
+
+def _untrimmed(message):
+    """The clearance must stand alone, even after a possible signature line."""
+    raw=re.sub(r'</(?:div|li|tr)>|<hr\b[^>]*>', '\n', _top(message),flags=re.I)
+    text=assignments.graph._plain_text(raw).replace('\r','').replace('**','')
+    top=re.split(r'(?im)^[ \t]*(?:from[ \t]*:|on .+ wrote:|>|begin forwarded message:)',text,maxsplit=1)[0]
+    return ' '.join(top.split()).replace('\u2019',"'")
+
+
+def _direct(message):
+    current = assignments.cover_note(dict(message,body={'content':_top(message)}))
     return ' '.join(current.split()).replace('\u2019',"'").strip()
 
 
 def _trusted(message):
     return (assignments.trusted(message) and assignments.job_mailbox(message)
             and not message.get('isDraft') and not re.search(
-                r'^(?:(?:re|fw|fwd):\s*|\[external\]\s*)*(?:automatic reply|out of office|undeliverable)\b',
+                r'^(?:(?:re|fw|fwd):\s*|\[external\]\s*)*(?:automatic reply|out of office|undeliverable|delivery status notification)\b',
                 str(message.get('subject') or '').strip(),re.I))
+
+
+def is_change(message):
+    """Allow actionable updates through the alert filter without treating them as assignments."""
+    if not _trusted(message):
+        return False
+    note=_direct(message)
+    return bool(_HOLD.search(note) or _RELEASE.search(note) or _READY.search(note)
+                or _SCHEDULE.search(note) or _RESCHEDULE.search(note))
 
 
 def validate_new(message,item):
@@ -99,6 +157,8 @@ def validate_new(message,item):
     note=_direct(message)
     if _HOLD.search(note):
         raise ValueError('Hold requested without a verified job. Confirm the affected site before dispatch.')
+    if _RELEASE.search(note):
+        raise ValueError('Hold release without a verified job. Confirm the existing record before dispatch.')
     if not _REPLY.match(str(message.get('subject') or '')):
         return
     if (item.get('verified_work_package') or item.get('_verified_work_order') or item.get('_ntp_confirmed')
@@ -117,6 +177,7 @@ def validate_new(message,item):
 
 
 def _action(item,text):
+    item['_suppress_dispatch']=True
     if not item.get('_office_action'):
         item['_office_action']=text
 
@@ -177,7 +238,8 @@ def _schedule(message,old,item,values,note,verified,locked):
     if reply or matches or uncertain:
         _clear(values,_PLAN)
     if not matches:
-        if uncertain and re.search(r'\b(?:crq|cut ?over|reschedul\w*|window)\b',note,re.I):
+        if _RESCHEDULE.search(note) or (uncertain and re.search(r'\b(?:crq|cut ?over|window)\b',note,re.I)):
+            _clear(values,_PLAN)
             _action(item,'Tentative or changed CRQ instructions. Verify the confirmed window before dispatch.')
         return
     tickets={'CRQ'+x for x in _TICKET.findall(str(message.get('subject') or '')+' '+note)}
@@ -190,9 +252,8 @@ def _schedule(message,old,item,values,note,verified,locked):
     try:
         month,day,year=map(int,re.split('[./]',match['date']))
         when=datetime(year if year>=100 else year+2000,month,day).date()
-        received=datetime.fromisoformat(message['receivedDateTime'].replace('Z','+00:00')).astimezone(
-            ZoneInfo('America/New_York')).date()
-        if when<received:
+        effective=_effective_time(message)
+        if when<effective.date():
             raise ValueError('Stale window')
     except (TypeError,ValueError,KeyError):
         _action(item,'Check the date of the updated CRQ before scheduling.')
@@ -208,6 +269,9 @@ def _schedule(message,old,item,values,note,verified,locked):
         return
     if window[3]:
         hour=hour%12+(12 if window[3].lower()=='pm' else 0)
+    if when==effective.date() and (hour,int(window[2]))<(effective.hour,effective.minute):
+        _action(item,'The updated CRQ start time has passed. Verify the work window before dispatch.')
+        return
     values.update({'Portal Planned Date':when.isoformat(),'Due Date':when.isoformat(),
                    'Portal Work Shift':'Night' if hour<6 or hour>=18 else 'Day'})
 
@@ -216,8 +280,13 @@ def apply_followup(message,old,item,values,*,same_thread,closed):
     """Update only eligible operational fields before the existing atomic row write."""
     if '_review_target' in item or item.get('_pending_order'):
         return
+    state=str(old.get('Status') or '').strip().casefold()
+    held=state in ('on hold','held')
+    if held:
+        item['_suppress_dispatch']=True
     if (closed or old.get('Done') or old.get('Date Completed') or old.get('Portal Billing Status')
             or re.search(r'\b(?:closed|removed|resolved|withdrawn|declined)\b',str(old.get('Status') or ''),re.I)):
+        item['_suppress_dispatch']=True
         _clear(values,_PLAN+_DEADLINE+('Portal NTP Due Date',))
         return
     locked=bool(old.get('Portal Office Due Date') or old.get('Portal Planning Audit'))
@@ -230,27 +299,33 @@ def apply_followup(message,old,item,values,*,same_thread,closed):
     note=_direct(message)
     new=_newer(message,old)
     verified=_identity(message,old,item,note,same_thread)
-    state=str(old.get('Status') or '').strip().casefold()
-    held=state in ('on hold','held')
-    if held:
+    pause=bool(_HOLD.search(note))
+    release=bool(_RELEASE.search(note))
+    if pause or release:
         item['_suppress_dispatch']=True
+        # A change of status cannot also retitle the job, transfer identifiers
+        # or authorize a schedule inherited from quoted mail.
+        changed=any(str(v or '')!=str(old.get(k) or '') for k,v in values.items())
+        values.clear()
+        if changed:
+            _action(item,'The hold instruction also changes job details. Verify the original job before dispatch.')
+            return
     if not new or not verified:
         if 'Portal Email Due Date' in values:
             _clear(values,_DEADLINE)
         if old.get('Portal Job Type')=='CRQ':
             _clear(values,_PLAN)
-        if new and (_HOLD.search(note) or _READY.search(note) or item.get('email_deadline')):
+        if new and (pause or release or _READY.search(note) or item.get('email_deadline') or _SCHEDULE.search(note)):
             _action(item,'Job change could not be matched to the confirmed site. Check the current message before dispatch.')
         return
-    if _HOLD.search(note):
-        item['_suppress_dispatch']=True
-        _clear(values,_PLAN+_DEADLINE+('Portal NTP Due Date',))
+    if pause:
         if (same_thread and old.get('Portal Intake Key') and state in ('','available','new','unassigned','not started')
                 and old.get('Portal Job Type') in ('Standard','Project')
                 and not any(old.get(k) for k in ('Portal Assigned At','Portal Claimed By','Assigned Technician',
                                                  'Portal Hold Reason','Portal Hold Waiting','Portal Planned Date'))
-                and not locked and not item.get('_outage_reply')
-                and not (_UNCERTAIN.search(note) or re.search(r"\b(?:don't hold|do not hold|never hold)\b",note,re.I))):
+                and not locked and not item.get('_outage_reply') and not release and not _READY.search(note)
+                and not (_UNCERTAIN.search(note) or re.search(
+                    r"\b(?:don't|do not|never) (?:hold|pause|stop|put|place|keep)\b",note,re.I))):
             values.update({'Status':'On hold','Portal Hold Reason':_HOLD_REASON,
                            'Portal Hold Waiting':_hold_reference({**old,**values},message,message['receivedDateTime'])})
             _action(item,'Graycliff requested a pause. The unassigned job is on hold pending written clearance.')
@@ -260,6 +335,9 @@ def apply_followup(message,old,item,values,*,same_thread,closed):
     if (held and same_thread and not locked and _explicit_clearance(message,old,item,values,note)):
         values.update({'Status':'Available','Portal Hold Reason':'','Portal Hold Waiting':''})
         item['_office_action']='Graycliff explicitly cleared its earlier hold. Job available for office scheduling. No crew dispatched.'
+        return
+    if release:
+        _action(item,'Verify the requested hold release against the current job and office instructions before dispatch.')
         return
     if held and (_READY.search(note) or item.get('_funding_evidence') or item.get('_ntp_confirmed')):
         if not (_UNCERTAIN.search(note) or re.search(r"\b(?:not|never|don't|cannot|can't|still on hold)\b",note,re.I)):
