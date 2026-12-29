@@ -1,0 +1,225 @@
+"""Synthetic mail and board boundaries. No external requests."""
+import base64
+import hashlib
+import json
+import sqlite3
+import time
+import unittest
+from email import policy, message_from_bytes
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+
+import intake_alerts as alerts
+import intake_monitor as watch
+import operations_intake as op
+import test_delivery_resilience as delivery
+
+
+def sheet(*rows):
+    names=sorted({k for row in rows for k in row})
+    return {'columns':[{'title':k,'id':i} for i,k in enumerate(names)],
+            'rows':[{'id':n,'cells':[{'columnId':names.index(k),'value':v} for k,v in row.items()]}
+                    for n,row in enumerate(rows,1)]}
+
+
+class Monitor(unittest.TestCase):
+    def setUp(self):
+        self.conn=sqlite3.connect(':memory:')
+        self.addCleanup(self.conn.close)
+        self.conn.row_factory=sqlite3.Row
+        self.db=lambda:self.conn
+        self.now=datetime.now(timezone.utc)
+        self.age=lambda n:(self.now-timedelta(minutes=n)).isoformat()
+        self.pages=[]
+        self.messages=[]
+        self.transport=self.enterContext(patch.object(watch.graph,'_request',side_effect=self.request))
+        self.pages_mock=self.enterContext(patch.object(watch.graph,'message_pages',side_effect=lambda *args:self.pages))
+        self.enterContext(patch.object(watch.graph,'mailbox',return_value='system@example.invalid'))
+        self.gaps=self.enterContext(patch.object(watch.coverage,'coverage_alerts',return_value=[]))
+        self.store=Mock()
+        self.store.get_sheet.side_effect=lambda sid,force=True:self.sheets.get(sid,sheet())
+        self.sheets={}
+        self.quiet={'Message Key':'SYSTEM','Last Checked':self.age(1),
+                    'Detail':'Inbox checked. '+json.dumps({'watchSince':self.age(60)})}
+        self.key=hashlib.sha256(b'<source>').hexdigest()
+        self.message={'id':'id','internetMessageId':'<source>','receivedDateTime':self.age(8),
+                      'subject':'Service request','from':{'emailAddress':{'address':'test@graycliffent.com'}}}
+        self.entry={'Message Key':self.key,'Received At':self.age(8),'State':'Imported','Job Key':'florence:1'}
+        self.job={'Task Name':'Synthetic site','Portal Intake Key':self.key,'Portal Job Type':'Standard'}
+        watch._setup(self.db)
+
+    def request(self,method,url,**kw):
+        if method=='GET':
+            return {'value':[]}
+        self.assertEqual((method,url.rsplit('/',1)[1]),('POST','sendMail'))
+        self.messages.append(message_from_bytes(base64.b64decode(kw['body']),policy=policy.default))
+
+    def run_pass(self,*rows,**stats):
+        self.sheets[1]=sheet(self.quiet,*rows)
+        watch.reconcile(self.store,self.db,'token',1,stats,at=self.now)
+        self.assertFalse(stats.get('watchErrors'),stats)
+        return stats
+
+    def test_all_folders_and_dedup(self):
+        self.pages=[[self.message,dict(self.message,isDraft=True)],[dict(self.message,id='moved'),
+                     dict(self.message,id='other',internetMessageId='other',**{'from':{'emailAddress':{'address':'a@graycliffent.com.invalid'}}})]]
+        for _ in range(20):
+            stats=self.run_pass()
+            self.assertEqual((stats['missingIntake'],stats['inboundChecked']),(1,1))
+        self.assertEqual(len(self.messages),1)
+        self.assertNotIn('mailFolders',self.pages_mock.call_args.args[1])
+        msg=self.messages[0]
+        self.assertEqual(str(msg['To']),alerts.RECIPIENT)
+        self.assertFalse(msg['Cc'] or msg['Bcc'])
+        self.assertIn('no intake record',msg.get_content())
+
+    def test_five_minute_sweep_and_no_reopening_old_removals(self):
+        self.run_pass(dict(self.entry,**{'Received At':self.age(1)}))
+        self.run_pass(dict(self.entry,**{'Received At':self.age(100)}))
+        self.assertFalse(self.messages)
+        self.run_pass(self.entry)
+        self.assertIn('no matching active row',self.messages[0].get_content())
+        self.store._request.assert_not_called()
+
+    def test_split_parent_needs_exact_child_and_late_import_is_checked(self):
+        parent=dict(self.entry,**{'Job Key':'','Detail':'Separate work orders imported: florence:1, columbia:2'})
+        self.run_pass(parent)
+        self.assertIn('child receipt',self.messages[-1].get_content())
+        self.run_pass(dict(self.entry,**{'Received At':self.age(360),'Last Checked':self.age(8)}))
+        self.assertIn('no matching active row',self.messages[-1].get_content())
+
+    def test_archive_move_and_automatic_reply(self):
+        self.sheets[op.SEARCH_SHEETS['History']]=sheet(self.job)
+        self.run_pass(self.entry)
+        self.run_pass(dict(self.entry,State='Needs review',Subject='Automatic reply: away'))
+        self.assertFalse(self.messages)
+
+    def test_abandoned_review_and_stale_failure(self):
+        self.conn.execute('CREATE TABLE portal_intake_review(message_key TEXT, started REAL, job_key TEXT)')
+        for key,job,age in [('old','PENDING:florence:1',1000),('new','',60),('done','DISMISSED',900)]:
+            self.conn.execute('INSERT INTO portal_intake_review VALUES (?,?,?)',(key,time.time()-age,job))
+        stats=self.run_pass(dict(self.entry,State='Import failed',**{'Received At':self.age(3000)}))
+        self.assertEqual(stats['staleClaims'],1)
+        self.assertEqual(len(self.messages),2)
+
+    def test_imported_document_warning_needs_delivery(self):
+        self.run_pass(dict(self.entry,Detail='Check files. Office alert: Rejected.',**{'Job Key':'history:8'}))
+        self.assertIn('Check files',self.messages[0].get_content())
+
+    def test_original_missing_and_receipt_missing(self):
+        self.sheets[op.AREA['Florence']]=sheet(self.job)
+        self.store.list_row_attachments.return_value=[]
+        self.run_pass(self.entry)
+        self.assertIn('Original email is missing',self.messages[-1].get_content())
+        self.store.list_row_attachments.return_value=[{'name':next(iter(op.review_source_names(self.key)))}]
+        self.run_pass(self.entry)
+        self.assertEqual(len(self.messages),2)
+        self.assertIn('No acknowledgment',self.messages[-1].get_content())
+        self.assertIn('job=florence%3A1',self.messages[-1].get_content())
+
+    def test_real_receipt_blocks_warning_and_followups_do_not_need_new_receipts(self):
+        self.sheets[op.AREA['Florence']]=sheet(self.job)
+        self.store.list_row_attachments.return_value=[{'name':next(iter(op.review_source_names(self.key)))}]
+        watch.receipts.reserve(self.db,'florence:1',self.key)
+        self.run_pass(self.entry)
+        self.assertFalse(self.messages)
+        self.sheets[op.AREA['Florence']]=sheet({**self.job,'Portal Intake Key':'another'})
+        self.conn.execute('DELETE FROM intake_inspections')
+        self.conn.execute('DELETE FROM intake_receipts')
+        self.run_pass(self.entry)
+        self.assertFalse(self.messages)
+
+    def test_gaps_pending_unassigned_and_closed(self):
+        self.gaps.return_value=[('coverage','Verify rotation.')]
+        self.sheets[op.AREA['Florence']]=sheet({'Status':'On hold'},{'Status':'On hold','Portal Hold Reason':'Awaiting release'},
+             {'Portal Job Type':'Outage'},{'Portal Job Type':'Outage','Status':'Completed'})
+        for _ in range(4):
+            stats=self.run_pass()
+            self.assertEqual([stats[k] for k in ('rotationWarnings','unassignedOutages','undocumentedHolds')],[1,1,1])
+        self.assertEqual(len(self.messages),3)
+
+    def test_interrupted_before_token_then_healthy(self):
+        watch.interrupted(self.db,None,{})
+        watch.interrupted(self.db,None,{})
+        self.assertFalse(self.messages)
+        self.run_pass()
+        self.assertEqual(len(self.messages),1)
+        self.assertIn('stopped before completion',self.messages[0].get_content())
+
+    def test_stuck_received_and_failed_claims(self):
+        for state in ('Received','Import failed','Needs review'):
+            stats=self.run_pass(dict(self.entry,State=state,**{'Job Key':''}))
+            self.assertEqual(stats['unresolvedIntake'],1)
+        self.assertEqual(len(self.messages),1)
+        self.assertIn('review='+self.key,self.messages[0].get_content())
+
+    def test_ambiguous_transport_never_reposts(self):
+        def fail(method,*a,**kw):
+            if method=='POST':
+                raise TimeoutError
+            return {'value':[]}
+        self.transport.side_effect=fail
+        for _ in range(15):
+            self.conn.execute('UPDATE intake_warnings SET checked=0')
+            self.run_pass(dict(self.entry,State='Received'))
+        self.assertEqual(sum(c.args[0]=='POST' for c in self.transport.call_args_list),1)
+        self.assertEqual(alerts.status(self.db,self.key),'Delivery could not be confirmed')
+
+    def test_explicit_rejection_retries_after_backoff(self):
+        def busy(method,*a,**kw):
+            if method=='POST':
+                raise HTTPError('',429,'Busy',None,None)
+            return {'value':[]}
+        self.transport.side_effect=busy
+        self.run_pass(dict(self.entry,State='Received'))
+        self.assertEqual(alerts.status(self.db,self.key),'Rejected')
+        self.transport.side_effect=self.request
+        self.run_pass(dict(self.entry,State='Received'))
+        self.assertFalse(self.messages)
+        self.conn.execute('UPDATE intake_warnings SET checked=0')
+        self.run_pass(dict(self.entry,State='Received'))
+        self.assertEqual(len(self.messages),1)
+
+    def test_fresh_database_checks_existing_sent_copy(self):
+        self.transport.side_effect=None
+        found={'internetMessageId':alerts.alert_id(self.key),'toRecipients':[{'emailAddress':{'address':alerts.RECIPIENT}}]}
+        self.transport.return_value={'value':[found]}
+        self.run_pass(dict(self.entry,State='Received'))
+        self.assertEqual(alerts.status(self.db,self.key),'Verified in Sent Items')
+        self.assertTrue(all(c.args[0]=='GET' for c in self.transport.call_args_list))
+        found['ccRecipients']=[{'emailAddress':{'address':'another@example.invalid'}}]
+        with self.assertRaises(ValueError):
+            alerts.already_sent('token',self.key)
+
+    def test_system_gap_and_deferred_ledger(self):
+        self.quiet['Last Checked']=self.age(28)
+        for _ in range(3):
+            self.run_pass(ledgerWriteDeferred=1)
+        self.assertEqual(len(self.messages),2)
+        self.assertTrue(any('gap' in m.get_content() for m in self.messages))
+
+    def test_recent_receipt_unconfirmed_one_notice(self):
+        issue={'job_key':'florence:3','message_key':self.key,'state':'UNCERTAIN','detail':'Check Sent Items.'}
+        with patch.object(watch.receipts,'reconcile_recent',return_value=[issue]):
+            self.assertEqual(self.run_pass()['receiptWarnings'],1)
+            self.run_pass()
+        self.assertEqual(len(self.messages),1)
+        self.assertIn('UNCERTAIN',self.messages[0].get_content())
+
+    def test_loop_continues_after_early_failure_and_bad_objects(self):
+        case=delivery.Delivery()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.list_recent_messages.return_value=[case.source,dict(case.source,internetMessageId='broken'),None,{}]
+        with patch.object(op,'terminal_receipt',side_effect=[RuntimeError('early failure'),None]), \
+             patch.object(watch,'reconcile') as monitor:
+            result=op.run(case.store,case.db,monitor_intake=True)
+        self.assertEqual(result['created'],1)
+        self.assertEqual(result['failed'],3)
+        self.assertEqual(result['intakeCheckErrors'],1)
+        monitor.assert_called_once()
+
+
+if __name__=='__main__':
+    unittest.main()

@@ -6,6 +6,7 @@ import re
 from email import policy
 from email.message import EmailMessage
 from email.utils import formatdate
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 
 import graph_import as graph
@@ -24,6 +25,23 @@ def alert_id(key):
     return '<fdgc-intake-'+hashlib.sha256(key.encode()).hexdigest()+'@firstdigitalsc.com>'
 
 
+def already_sent(token, key):
+    query = urlencode({'$filter':"internetMessageId eq '"+alert_id(key)+"'",
+                       '$select':'internetMessageId,toRecipients,ccRecipients,bccRecipients,isDraft', '$top':'2'})
+    found = graph._request('GET', f'{graph.GRAPH_ROOT}/users/{quote(graph.mailbox(), safe="")}/mailFolders/sentitems/messages?{query}',token=token)
+    matches = found.get('value') if isinstance(found,dict) else None
+    if not isinstance(matches,list) or found.get('@odata.nextLink') or len(matches)>1:
+        raise ValueError('Sent Items lookup was not confirmed.')
+    if not matches:
+        return False
+    hit = matches[0]
+    if (hit.get('internetMessageId') != alert_id(key) or hit.get('isDraft')
+            or hit.get('ccRecipients') or hit.get('bccRecipients')
+            or [r.get('emailAddress',{}).get('address','').lower() for r in hit.get('toRecipients',[])] != [RECIPIENT]):
+        raise ValueError('Office alert recipients could not be verified.')
+    return True
+
+
 def status(db, key, token=None):
     initialize(db)
     with db() as connection:
@@ -32,12 +50,7 @@ def status(db, key, token=None):
         return None
     state = row[0]
     if token and state in ('Accepted', 'Sending', 'Delivery could not be confirmed'):
-        query = urlencode({'$filter':"internetMessageId eq '"+alert_id(key)+"'", '$select':'internetMessageId,toRecipients', '$top':'2'})
-        found = graph._request('GET', f'{graph.GRAPH_ROOT}/users/{quote(graph.mailbox(), safe="")}/mailFolders/sentitems/messages?{query}',token=token)
-        matches = found.get('value') if isinstance(found,dict) else None
-        if not isinstance(matches, list):
-            raise ValueError('Sent Items lookup was not confirmed.')
-        if len(matches)==1 and matches[0].get('internetMessageId') == alert_id(key) and [r.get('emailAddress',{}).get('address','').lower() for r in matches[0].get('toRecipients',[])] == [RECIPIENT]:
+        if already_sent(token,key):
             state = 'Verified in Sent Items'
             with db() as connection:
                 connection.execute('UPDATE intake_office_alerts SET state=? WHERE message_key=?',(state,key))
@@ -50,10 +63,12 @@ def notify(db, token, key, subject, reason, *, regular=False, job_key=''):
     with db() as connection:
         inserted = connection.execute('INSERT OR IGNORE INTO intake_office_alerts VALUES (?, ?)',
                                       (key, 'Sending')).rowcount
+        if not inserted:
+            inserted = connection.execute("UPDATE intake_office_alerts SET state='Sending' WHERE message_key=? AND state='Rejected'",(key,)).rowcount
     if not inserted:
         return None
     title = 'Graycliff assignment queued as Regular' if regular else 'Graycliff assignment needs office action'
-    if regular and re.fullmatch(r'(?:florence|columbia):[0-9]+', job_key):
+    if re.fullmatch(r'(?:florence|columbia):[0-9]+', job_key):
         url = PORTAL+'?'+urlencode({'job':job_key})
     elif re.fullmatch(r'[0-9a-f]{64}', key):
         url = PORTAL+'?'+urlencode({'review':key})
@@ -71,10 +86,12 @@ def notify(db, token, key, subject, reason, *, regular=False, job_key=''):
     try:
         graph._request('POST', f'{graph.GRAPH_ROOT}/users/{quote(graph.mailbox(), safe="")}/sendMail',
                        token=token, body=base64.b64encode(message.as_bytes()), headers={'Content-Type': 'text/plain'})
-    except Exception:
+    except Exception as exc:
         # A lost response could follow an accepted send. Keep the durable record
         # and surface uncertainty without sending a second copy every poll.
-        state = 'Delivery could not be confirmed'
+        failure = exc.__cause__ if isinstance(exc,graph.GraphImportError) else exc
+        rejected = isinstance(failure, HTTPError) and failure.code in (400,401,403,404,413,415,422,429)
+        state = 'Rejected' if rejected else 'Delivery could not be confirmed'
     with db() as connection:
         connection.execute('UPDATE intake_office_alerts SET state=? WHERE message_key=?', (state,key))
     return state
