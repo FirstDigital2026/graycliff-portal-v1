@@ -27,6 +27,19 @@ _WORK=re.compile(r'\b(?:assign\w*|dispatch|outages?|NTP|work order|prism|PID|CRQ
                  r'cutover|down(?:ed)? (?:cable|fiber)|fiber cut|permanent repair|emergency|'
                  r'please (?:send|handle|take care)|\d{7,10}\s+\d{1,6}\b|[0-9][A-Z]\d{2,4}E)\b',re.I)
 _REPLY=re.compile(r'^\s*(?:\[external\]\s*)*(?:re:|automatic reply:|out of office:|undeliverable:)',re.I)
+_EXTRA_WORK=re.compile(
+    r'\b(?:\d{7,12}[a-z]?\s*[-–—/:,|_#]+\s*\d{1,6}\b|'
+    r'(?:roll|send|dispatch|need)(?:\s+out)?\s+(?:(?:a|the|your|our|another)\s+)?(?:truck|crew|tech(?:nician)?s?)\b|'
+    r'(?:repair|fix|replace|damaged?|broken|bad|dead)\b.{0,35}\b(?:MST|OTE|terminal|splitter)\b|'
+    r'(?:MST|OTE|terminal|splitter)\b.{0,25}\b(?:damaged?|broken|bad|dead|repair|replace)\b|'
+    r'(?:fiber|cable|span)\s+(?:down|cut)|(?:cut|down|damaged)\s+(?:fiber|cable|span)|'
+    r'(?:no|low)\s+lights|fiber verification|ECO\s+OUT|cell tower)\b',re.I)
+_CLOSEOUT=re.compile(r'\b(?:close[\s-]?outs?|as[\s-]?builts?|hands off|work completed)\b',re.I)
+_FRESH_REQUEST=re.compile(r'\b(?:please|can you|could you|need (?:you |someone )?to|'
+                          r'need (?:a |the )?(?:truck|crew|tech)|new (?:job|outage|incident)|'
+                          r'roll (?:a |the |your )?truck)\b',re.I)
+_ORDER_FILE=re.compile(r'\b(?:ntp|prism|pid|wo|work order|crq|before fiber|after fiber)\b',re.I)
+_PACKET_HINT=object()
 
 
 def _time(value):
@@ -64,10 +77,80 @@ def safe_content(m):
 
 def candidate(m):
     subject=str(m.get('subject') or '')
-    if _REPLY.match(subject) or not safe_content(m):
+    if _REPLY.match(subject) or m.get('_private_attachment') or not safe_content(m):
         return False
     note=assignments.cover_note(m)
-    return bool(_WORK.search(subject+' '+note+' '+assignments.current(m)[1][:1200]))
+    text=' '.join((subject+' '+note+' '+assignments.current(m)[1][:1200]).split())
+    return bool(_WORK.search(text) or m.get('_packet_hint') is _PACKET_HINT
+                or _EXTRA_WORK.search(text) and not _CLOSEOUT.search(note))
+
+
+def _file_private(name):
+    return bool(_PRIVATE.search(re.sub(r'[_-]+',' ',str(name))))
+
+
+def _attachment_hint(token,root,m):
+    """Inspect names only. Do not obtain the body of an unrelated attachment."""
+    path=root+'/messages/'+quote(m['id'],safe='')+'/attachments'
+    url=path+'?$top=100&$select=id,name,isInline,contentType'
+    seen=set()
+    names=[]
+    while url:
+        if not url.startswith(path+'?') or url in seen:
+            raise ValueError('Unverified attachment listing.')
+        seen.add(url)
+        page,url=graph._attachment_page(graph._request('GET',url,token=token))
+        for entry in page:
+            if entry.get('isInline'):
+                continue
+            name=str(entry.get('name') or '').strip()
+            if not name:
+                raise ValueError('Attachment name is missing.')
+            names.append(name)
+    if not names:
+        return 'unknown'
+    if any(_file_private(n) for n in names):
+        return 'private'
+    if any(n.casefold().endswith(('.pdf','.zip')) for n in names):
+        return 'packet'
+    if any(_ORDER_FILE.search(re.sub(r'[_-]+',' ',n)) or
+           n.casefold().endswith(('.xlsx','.xls','.kmz','.kml','.eml','.msg','.dwg')) or
+           (re.search(r'\.(?:png|jpe?g|heic|tiff?)$',n,re.I) and
+            not re.match(r'^(?:image\d{3}\.|logo|signature|emailbanner|graycliffemailonly)',n,re.I))
+           for n in names):
+        return 'documents'
+    return 'other'
+
+
+def _triage(token,root,m):
+    """Identify possible work missed by the original text rules before filing it."""
+    reason=updates.classify(m)
+    subject=str(m.get('subject') or '')
+    if reason or updates._AUTO.match(subject):
+        return m,reason
+    note=assignments.cover_note(m)
+    request=_FRESH_REQUEST.search(note) and _EXTRA_WORK.search(note) and not _CLOSEOUT.search(note)
+    if _REPLY.match(subject):
+        return m,'request' if request else ''
+    if not safe_content(m):
+        return m,'request' if request and not _PRIVATE.search(subject) else ''
+    text=' '.join((subject+' '+note+' '+assignments.current(m)[1][:1200]).split())
+    if _WORK.search(text):
+        return m,''
+    if _CLOSEOUT.search(note):
+        return m,''
+    if m.get('hasAttachments'):
+        hint=_attachment_hint(token,root,m)
+        if hint=='private':
+            return dict(m,_private_attachment=True),'request' if _EXTRA_WORK.search(text) else ''
+        if hint in ('unknown','documents'):
+            return m,'documents'
+        if hint=='packet':
+            m=dict(m,_packet_hint=_PACKET_HINT)
+    if candidate(m) and (re.search(r'\?|\b(?:if|unless|waiting on|pending|already|tentative)\b',note,re.I)
+                         or _CLOSEOUT.search(subject)):
+        return m,'request'
+    return m,''
 
 
 def _metadata(token,root,start,end):
@@ -118,7 +201,7 @@ def _packet(token,root,message):
         raise ValueError('Original source was not confirmed.')
     files=[]
     for name,mime,data in op.source_attachments(raw):
-        if _PRIVATE.search(name):
+        if _file_private(name):
             raise ValueError('Mixed assignment and private file.')
         files.append({'@odata.type':'#microsoft.graph.fileAttachment','name':name,'size':len(data),
                       'isInline':mime.startswith('image/') and op.signature_graphic(name,mime,data),
@@ -212,16 +295,23 @@ def prepare(store,token,root,m,withdrawn):
     if (not item or item.get('_packets') or item.get('_format_fallback') or not item.get('address')
             or item.get('market') not in op.AREA):
         raise ValueError('Unconfirmed direct assignment.')
+    if (m.get('_packet_hint') is _PACKET_HINT
+            and not any(item.get(k) for k in ('_verified_work_order','verified_work_package','_ntp_confirmed'))
+            and not _confirmed_order(item,m,files)):
+        raise ValueError('Attachment alone does not authorize dispatch.')
     return m,files,item
 
 
-def _process(store,db,token,sid,root,m,key,stats,withdrawn):
+def _process(store,db,token,sid,root,m,key,stats,withdrawn,*,owner,blocked):
     import operations_intake as op
     from intake_monitor import report
     prepared=prepare(store,token,root,m,withdrawn)
     if not prepared:
         return False
     m,files,item=prepared
+    if blocked and updates.scopes(owner,m,item=item) & blocked:
+        stats['directSuppressed']=stats.get('directSuppressed',0)+1
+        raise ValueError('The verified order conflicts with a pending instruction.')
     if op.thread_match(store,m) or op.locate(store,item):
         raise ValueError('Check the existing job before attaching directly addressed correspondence.')
     item['_packet_target']=None  # a new row only, rechecked under the job lock
@@ -244,9 +334,10 @@ def _process(store,db,token,sid,root,m,key,stats,withdrawn):
         else:
             if stats.get('acknowledgment'):
                 detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
-            phone=op.notify_import_assignment(store,job,item.get('_alert_source') or key,db)
+            opts={'expected':item['_auto_assignment']} if item.get('_auto_assignment') else {}
+            phone=op.notify_import_assignment(store,job,item.get('_alert_source') or key,db,**opts)
             if phone and str(phone.get('state','')).upper() not in ('ACCEPTED','SUPERSEDED','SENT','VERIFIED_SENT'):
-                item['_office_action']='Confirm technician notification now.'
+                item['_office_action']=phone['detail'] if phone.get('checkShift') else 'Confirm technician notification now.'
         issue=item.get('_office_action') or item.get('_source_followup')
         if item.get('_pending_order') and not issue:
             issue=item.get('_waiting_for') or item.get('_pending_reason')
@@ -306,7 +397,7 @@ def _screen(token,root,owner,start,now,known,db,stats):
                     or info.get('conversationId') and info['conversationId']!=m.get('conversationId')
                     or not start<=_time(m.get('receivedDateTime'))<now):
                 raise ValueError('Source changed.')
-            action=updates.classify(m)
+            m,action=_triage(token,root,m)
             pending.append((m,key,action,updates.scopes(owner,m,control=bool(action))))
         except Exception:
             pending.append((info,key,'check',updates.scopes(owner,info)))
@@ -332,13 +423,14 @@ def _remember(db,pending,now,blocked,*,shared=False):
                     c.execute(sql,(scope,now.timestamp()))
 
 
-def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,blocked,covered,shared):
+def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,blocked,covered,shared,owner):
     import operations_intake as op
     controls=updates.BLOCK|{'check','conditional'}
     # Process the original request ahead of routine forwards on that thread.
     for m,key,action,scopes in sorted(pending,key=lambda p:str(p[0].get('receivedDateTime') or '')):
         if not key:
             continue
+        outcome='routed'
         try:
             if action:
                 job=''
@@ -348,12 +440,15 @@ def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,bl
                                     for other_mail,other,reason,related in pending)):
                     job=updates.hold(store,token,root,m)
                 _alert(db,token,stats,key,m,'held' if job else action,job,primary=covered.get(key,'') if not job else '')
+                if job:
+                    outcome='held'
             elif _time(m['receivedDateTime'])>=end and not (scopes & blocked):
                 # Keep the normal shared-mailbox head start for new work.
                 continue
             elif candidate(m):
                 if scopes & blocked:
                     stats['directSuppressed']=stats.get('directSuppressed',0)+1
+                    outcome='suppressed'
                     # A same-batch control already has one office alert.
                     if not any(reason in controls and related & scopes
                                for _,_,reason,related in pending):
@@ -361,15 +456,28 @@ def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,bl
                         _alert(db,token,stats,key,m,primary=primary)
                 elif not op.recent_source(m['receivedDateTime'],now):
                     raise ValueError('A delayed request needs confirmation before dispatch.')
-                elif _process(store,db,token,sid,root,m,key,stats,withdrawn):
+                elif _process(store,db,token,sid,root,m,key,stats,withdrawn,owner=owner,blocked=blocked):
                     stats['directImported']=stats.get('directImported',0)+1
+                    outcome='imported'
+                else:
+                    outcome='skipped_commercial'
+            elif m.get('_private_attachment') or not safe_content(m):
+                outcome='skipped_private'
+            elif _REPLY.match(str(m.get('subject') or '')):
+                outcome='skipped_reply'
+            else:
+                outcome='skipped_other'
         except Exception:
+            outcome='routed'
             _alert(db,token,stats,key,m)
         finally:
             stats.pop('_saved_job_key',None)
             stats.pop('acknowledgment',None)
         with db() as c:
             c.execute('INSERT OR IGNORE INTO direct_checked VALUES (?,?)',(key,now.timestamp()))
+            # Private audit trail only. Do not put mailbox content into the
+            # shared ledger or keep it alongside this opaque identity.
+            c.execute('INSERT OR REPLACE INTO direct_dispositions VALUES (?,?,?)',(key,now.timestamp(),outcome))
 
 
 def _shared_scopes(token,owner,m):
@@ -410,6 +518,8 @@ def screen_run(store,db,token,sid,stats,incoming,*,at=None):
         with db() as c:
             c.execute('CREATE TABLE IF NOT EXISTS direct_checked (key TEXT PRIMARY KEY,stamp REAL)')
             c.execute('DELETE FROM direct_checked WHERE stamp<?',((now-timedelta(days=2)).timestamp(),))
+            c.execute('CREATE TABLE IF NOT EXISTS direct_dispositions (key TEXT PRIMARY KEY,stamp REAL,outcome TEXT)')
+            c.execute('DELETE FROM direct_dispositions WHERE stamp<?',((now-timedelta(days=90)).timestamp(),))
             known.update(r[0] for r in c.execute('SELECT key FROM direct_checked'))
             c.execute('CREATE TABLE IF NOT EXISTS direct_stops (scope TEXT PRIMARY KEY,stamp REAL)')
             c.execute('DELETE FROM direct_stops WHERE stamp<?',((now-timedelta(days=2)).timestamp(),))
@@ -465,7 +575,7 @@ def conflict(screened,message,item):
     import intake_changes
     if intake_changes._HOLD.search(intake_changes._direct(message)):
         return False  # let the primary handler apply a safe hold on an existing job
-    scopes=updates.scopes(screened['owner'],message)
+    scopes=updates.scopes(screened['owner'],message,item=item)
     if not scopes & screened['blocked']:
         return False
     # The shared handler raises GuardReview with a fixed explanation. Avoid
@@ -486,6 +596,6 @@ def check_direct(store,db,token,sid,stats,withdrawn,*,at=None,screened=None):
     try:
         _screened_process(store,db,token,sid,stats,withdrawn,screened['root'],screened['pending'],
                           screened['now'],screened['end'],screened['blocked']|screened['shared_blocked'],
-                          screened['covered'],screened['shared'])
+                          screened['covered'],screened['shared'],screened['owner'])
     except Exception as exc:
         _deferred(db,token,stats,screened['now'],exc)

@@ -99,6 +99,13 @@ def handle(store,db,payload):
     action, role = payload.get('action'), payload.get('role')
     if role not in ('office','lead'):
         raise PermissionError('Office or lead technician access required.')
+    if action=='delivery_issues':
+        # The signed office bridge supplies the authenticated portal actor.
+        actor=payload.get('actor')
+        if not isinstance(actor,str) or actor.strip().casefold()!=intake_alerts.RECIPIENT.casefold():
+            raise PermissionError('Only the designated intake recipient can view delivery issues.')
+        from intake_monitor import office_delivery_issues
+        return {'issues':office_delivery_issues(db)}
     if action in ('billing_list','billing_inspect','billing_recheck'):
         if role!='office':
             raise PermissionError('Office access is required for billing review.')

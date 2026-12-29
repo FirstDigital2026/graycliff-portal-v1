@@ -34,18 +34,35 @@ def _roster(store):
     return [op.vals(sheet,r) for r in sheet['rows']],''
 
 
-def _intervals(rows,market):
+def _local_date(row,key):
+    try:
+        value=datetime.fromisoformat(str(row.get(key) or '').strip())
+        return value if value.tzinfo is None else None
+    except (TypeError,ValueError):
+        return None
+
+
+def _unrelated(start,end,instant):
+    """Only disregard malformed dates when they cannot affect this assignment."""
+    if instant is None:
+        return False
+    if start is not None and end is not None:
+        # For reversed dates, consider both possible orders.
+        return instant<min(start,end) or instant>max(start,end)
+    return bool((start and instant<start) or (end and instant>=end))
+
+
+def _intervals(rows,market,*,instant=None):
     windows = []
+    error = ''
     for row in rows:
         if str(row.get('Area') or '').strip().casefold()!=market.casefold():
             continue
-        try:
-            start,end = [datetime.fromisoformat(str(row.get(k) or '').strip())
-                         for k in ('Start Date','End Date')]
-            if start.tzinfo or end.tzinfo or end<=start:
-                return [],_INVALID
-        except (TypeError,ValueError):
-            return [],_INVALID
+        start,end = _local_date(row,'Start Date'),_local_date(row,'End Date')
+        if start is None or end is None or end<=start:
+            if not _unrelated(start,end,instant):
+                error = _INVALID
+            continue
         name = str(row.get('Technician') or '').strip()
         email = str(row.get('Email') or '').strip()
         off = str(row.get('Not On Call') or '').strip().casefold()
@@ -56,7 +73,7 @@ def _intervals(rows,market):
               or not re.fullmatch(r"[\w.+%-]+@(?:[\w-]+\.)+[a-z]{2,63}",email,re.I)):
             issue = _BAD
         windows.append((start,end,issue,name,email))
-    return windows,''
+    return windows,error
 
 
 def _current(windows,instant):
@@ -69,10 +86,10 @@ def _current(windows,instant):
 def assign_on_call(store, market, values, *, at=None):
     """An outage must still save when the rotation itself is unavailable."""
     try:
-        now = _eastern(at)
         rows,issue = _roster(store)
         if not issue:
-            windows,issue = _intervals(rows,market)
+            now = _eastern(at)
+            windows,issue = _intervals(rows,market,instant=now.replace(tzinfo=None))
         if not issue:
             issue,shift = _current(windows,now.replace(tzinfo=None))
         if not issue:
@@ -82,6 +99,48 @@ def assign_on_call(store, market, values, *, at=None):
     except Exception:
         issue = _FAILURE
     return f'{market} outage saved unassigned ({issue}). Confirm coverage and contact a technician now.'
+
+
+def _assignment(values):
+    name=' '.join(str(values.get('Assigned Technician') or '').split()).casefold()
+    email=str(values.get('Portal Claimed By') or '').strip().casefold()
+    stamp=datetime.fromisoformat(str(values.get('Portal Assigned At') or '').replace('Z','+00:00'))
+    if not name or not email or stamp.tzinfo is None:
+        raise ValueError('Incomplete automatic assignment.')
+    return name,email,stamp.astimezone(timezone.utc)
+
+
+def automatic_dispatch_issue(store,market,expected,current,*,at=None):
+    """Recheck an automatic assignment before its first push. Never change a claim."""
+    try:
+        name,email,assigned=_assignment(expected)
+        if _assignment(current)!=(name,email,assigned):
+            return 'The outage assignment changed before phone notification. Confirm the technician was reached.'
+        rows,issue=_roster(store)
+        if not issue:
+            now=_eastern(at)
+            instant=now.replace(tzinfo=None)
+            windows,issue=_intervals(rows,market,instant=instant)
+        if not issue:
+            issue,shift=_current(windows,instant)
+        if not issue:
+            original=_eastern(assigned).replace(tzinfo=None)
+            if (assigned<=now.astimezone(timezone.utc) and shift[0]<=original<shift[1]
+                    and name==' '.join(shift[3].split()).casefold() and email==shift[4].casefold()):
+                return ''
+            issue='on-call shift changed'
+    except Exception:
+        issue='assignment or current shift could not be verified'
+    return f'Outage phone notification paused ({issue}). Verify the assignment and contact the technician now.'
+
+
+def _unknown_area(row):
+    area=str(row.get('Area') or '').strip().casefold()
+    if area in {m.casefold() for m in _AREAS}:
+        return False
+    # Ignore empty rows and default checkbox values.
+    return bool(area or any(str(row.get(k) or '').strip() for k in ('Start Date','End Date','Technician','Email'))
+                or str(row.get('Not On Call') or '').strip().casefold() in ('yes','true','1'))
 
 
 def coverage_alerts(store, *, at=None, lookahead_hours=24):
@@ -96,11 +155,12 @@ def coverage_alerts(store, *, at=None, lookahead_hours=24):
     if issue:
         return [('rotation-'+issue, f'Check both service areas ({issue}).')]
     alerts = []
+    if any(_unknown_area(row) for row in rows):
+        alerts.append(('rotation-unknown-area','Check the rotation for a missing or unrecognized service area.'))
     for market in _AREAS:
         windows,error = _intervals(rows,market)
         if error:
             alerts.append((f'rotation-{market}-dates',f'Check {market} for {error}.'))
-            continue
         # Check every boundary for overlapping or invalid shifts. An empty
         # interval is normal. An actual unassigned outage has its own alert.
         bounds = {t for w in windows for t in w[:2]}

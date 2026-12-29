@@ -126,38 +126,57 @@ def classify(m):
     return ''
 
 
-def identifiers(m):
+def _current_identifiers(m,item):
+    # Only current instructions and verified parser output can block a dispatch.
+    # Never use quoted tickets, signatures or an unrelated phase as a match.
+    subject=str(m.get('subject') or '')
+    body=_note(m)
+    current=subject+'\n'+body
+    ticket_pattern=r'\b(INC|CRQ)[\s:#=-]*(\d{6,15})\b'
+    tickets=set(re.findall(ticket_pattern,current,re.I))
+    for field in ('incident_id','crq_id'):
+        tickets.update(re.findall(ticket_pattern,str(item.get(field) or ''),re.I))
+    if tickets:
+        for kind,number in tickets:
+            yield kind.lower()+':'+number
+        # A stop naming a ticket must never block other tickets sharing a PID.
+        if not item:
+            return
+    if item.get('type')=='CRQ' or re.search(r'\b(?:CRQ\d*|cut[- ]?over)\b',current,re.I):
+        phase='cutover'
+    elif item.get('type')=='Outage' or re.search(r'\b(?:INC\d{6,}|outages?|no light|low light|emergency|fiber cut)\b',current,re.I):
+        phase='outage'
+    else:
+        phase='standard'
+    for kind,field,label in (('pid','pid',r'(?:PID|PRISM)(?: ID)?'),
+                             ('wo','wo',r'(?:NTP|WO|work order)(?: number)?')):
+        value=str(item.get(field) or '').strip()
+        numbers=set(re.findall(r'\b'+label+r'[\s:#=-]*(\d{6,12})\b',current,re.I))
+        if value:
+            numbers.add(value)
+        if kind=='pid':
+            lead=re.match(r'^\s*(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)*(\d{7,12})(?:\s*[-:/–—]\s*|\s+)\d{1,6}\s+',subject,re.I)
+            if lead:
+                numbers.add(lead[1])
+        for number in numbers:
+            if re.fullmatch(r'\d{7,12}' if kind=='pid' else r'\d{6,12}',number):
+                yield kind+':'+phase+':'+number
+
+
+def identifiers(m,*,item=None):
     """Opaque, owner-bound suppression keys. These never select a job to edit."""
     thread=str(m.get('conversationId') or '').strip()
     if thread:
         yield 'thread:'+thread
     if m.get('internetMessageId'):
         yield 'original:'+str(m['internetMessageId']).strip()
-    subject=str(m.get('subject') or '')
-    # Construction, an emergency and a planned cutover can share a PID.
-    # A ticket-specific pause must not sideline a different work phase.
-    tickets=re.findall(r'\b(INC|CRQ)[: #=-]*(\d{6,15})\b',subject,re.I)
-    if tickets:
-        for kind,number in tickets:
-            yield kind.lower()+':'+number
-        return
-    if re.search(r'\b(?:CRQ|cut ?over)\b',subject,re.I):
-        phase='cutover'
-    elif re.search(r'\b(?:outages?|no light|low light|emergency|fiber cut)\b',subject,re.I):
-        phase='outage'
-    else:
-        phase='standard'
-    for number in re.findall(r'\b(?:PID|PRISM)(?: ID)?[: #=-]*(\d{7,12})\b',subject,re.I):
-        yield 'pid:'+phase+':'+number
-    lead=re.match(r'^\s*(?:(?:RE|FW|FWD):\s*|\[EXTERNAL\]\s*)*(\d{7,12})\s+\d{1,6}\s+',subject,re.I)
-    if lead:
-        yield 'pid:'+phase+':'+lead[1]
-    for number in re.findall(r'\b(?:NTP|WO|work order)(?: number)?[: #=-]*(\d{6,12})\b',subject,re.I):
-        yield 'wo:'+phase+':'+number
+    yield from _current_identifiers(m,item or {})
+    for child,part,_ in (item or {}).get('_packets') or ():
+        yield from _current_identifiers(child,part)
 
 
-def scopes(owner,m,*,control=False):
-    keys=set(identifiers(m))
+def scopes(owner,m,*,control=False,item=None):
+    keys=set(identifiers(m,item=item))
     if control:
         # Outlook conversation IDs may differ across recipient mailboxes.
         # Match only the exact reply parent, not unrelated older ancestors.
