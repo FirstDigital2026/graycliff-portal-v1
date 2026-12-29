@@ -2245,6 +2245,13 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                            'City':item['city'],'Portal Intake Key':key,'Portal Incident ID':incident,
                            'Notes':'Email intake: '+item['subject']+planning_note+'\n'+item['body'][:3000]})
             if pending:
+                if item['_pending_reason']=='Awaiting funding approval and the NTP.' and not item.get('pid'):
+                    # A road label can corroborate a held request but cannot
+                    # verify a house number printed inside a raster title block.
+                    item['_office_action'] = ('Office hold saved. Verify the street number and PRISM ID against the '
+                                              'map title block before release. The typed address is provisional.')
+                    item['_waiting_for'] = ('Verify the street number and PRISM ID on the map. '
+                                            'Await written funding approval and the NTP before dispatch.')
                 values.update({'Status':'On hold', 'Portal Hold Reason':item['_pending_reason'],
                                'Portal Hold Waiting':item.get('_waiting_for') or
                                    'Awaiting written release from Graycliff before scheduling or dispatch.',
