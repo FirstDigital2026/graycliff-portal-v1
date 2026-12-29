@@ -49,6 +49,15 @@ class OutageEvidence(unittest.TestCase):
         item = self.recognize(forward(report=REPORT+' Previous PID 7999111. WO 123455644324111.'))
         self.assertEqual((item['pid'],item['wo']),('',''))
 
+    def test_outer_table_loses_its_separator_in_outlook(self):
+        for html in (True, False):
+            for company in ("Graycliff Enterprise Solutions, LLC", "Communications & Broadband Services"):
+                footer = "Example Person Field Supervisor "+company+"\n301 Office Road, Aiken, SC Office: 555"
+                item = self.recognize(forward(outer=footer,html=html))
+                self.assertEqual((item['address'],item['city']),("77 Example Rd","Florence"))
+                with self.assertRaises(ValueError):
+                    self.recognize(forward(outer="Please roll to 11 Another Rd, Aiken, SC.\n"+footer,html=html))
+
     def test_signature_is_not_a_dispatch_or_a_second_site(self):
         item = self.recognize(forward('Please roll a splicer to 77 Example Road Florence 29501.\n'
                                       'Send photos once completed.\nPID for billing - 7999111'))

@@ -27,6 +27,23 @@ def incident_id(text):
     match = re.search(r'\bINC\s*(\d{9,15})\b', str(text), re.I)
     return 'INC'+match.group(1) if match else ''
 
+def incident_text(body):
+    """Keep each message's instructions ahead of its signature and quoted footer."""
+    body = re.sub(r'(?m)^(?:[ \t]*>[ \t]*)+', '', body)
+    blocks = re.split(r'(?im)(?=^[ \t]*(?:(?:From|Sent|Subject):|On [^\n]{1,360}(?:\n[ \t]*)?wrote:|Begin forwarded message:))',body)
+    kept = []
+    for block in blocks:
+        # Strip contact sections separately inside each forwarded message.
+        head = re.split(r'(?im)^[ \t*_]*(?:respectfully\b|(?:(?:kind|best) )?regards\b|'
+                        r'thanks[!. ,]*$|thank you[!. ,]*$|get outlook for\b|'
+                        r'(?:project|construction|operations) (?:manager|coordinator)\b|'
+                        r'(?:e-?mail address|office(?: phone)?|mobile|fax)\s*:|'
+                        r'graycliff enterprise(?:s)?(?: solutions)?\b|'
+                        r'the contents of this e-mail\b|important:\s+neither\b)', block, maxsplit=1)[0]
+        kept.append(head)
+    return '\n'.join(kept)
+
+
 def dispatch_site(body):
     """An explicit crew destination wins over quoted sites and signature offices.
 
@@ -34,7 +51,7 @@ def dispatch_site(body):
     Multiple destinations on that instruction remain a real ambiguity.
     """
     pattern = r'\b('+STREET+r')\s*[, ]+([A-Za-z .\'-]{2,35}?)\s*[, ]+SC\b'
-    instruction = r'\b(?:move\s+(?:(?:your|the|our)\s+)?crews?\s+(?:over\s+)?to|(?:send|dispatch|roll)\s+(?:(?:your|the|our|a)\s+)?(?:crews?|splicers?|techs?)\s+(?:over\s+)?to|(?:job|work|repair|damage)\s+(?:location|address)\s*[:=-])\s*'
+    instruction = r'\b(?:respond\s+to\s+this\s+(?:event|incident)\s+at|move\s+(?:(?:your|the|our)\s+)?crews?\s+(?:over\s+)?to|(?:send|dispatch|roll)\s+(?:(?:your|the|our|a)\s+)?(?:crews?|splicers?|techs?)\s+(?:over\s+)?to|(?:job|work|repair|damage)\s+(?:location|address)\s*[:=-])\s*'
     for line in body.splitlines():
         command = re.search(instruction, line, re.I)
         if not command:

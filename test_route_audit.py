@@ -4,7 +4,7 @@ from unittest.mock import patch
 import intake_assignment as assignments
 import operations_intake as op
 from test_assignment_evidence import mail
-from intake_replay import SimulatedBoards, simulate
+from intake_replay import SimulatedBoards, simulate, verdict
 
 
 class Audit(unittest.TestCase):
@@ -96,6 +96,37 @@ class Audit(unittest.TestCase):
         with patch.object(op.graph,"_candidate_document_texts",return_value=order()):
             with self.assertRaisesRegex(ValueError,"Late paperwork"):
                 simulate(m,[])
+
+    def test_ignore_instructions_and_withheld_releases(self):
+        from test_assignment_evidence import order
+        with patch.object(op.graph,"_candidate_document_texts",return_value=order()):
+            for text in ("Duplicate, please ignore.", "Please disregard this job.", "Waiting on approval.",
+                         "Pending funding.", "Funding is pending.", "This job is not yet approved."):
+                m = mail("7999800 110 Fictional Rd Aiken Push Light",text)
+                m.update(id="withheld")
+                with self.subTest(text=text):
+                    self.assertIsInstance(verdict(m,[])[0],str)
+        for text in ("Please ignore the old attachment and use the new map.",
+                     "Do not ignore this one. Please proceed.",
+                     "Permit has been approved.", "Please get locates called in while the permit is pending."):
+            self.assertFalse(assignments.withheld_instruction(text))
+
+    def test_phone_quoted_handoff_after_signature(self):
+        body = "Thank you,\nExample Team\n>>> On Monday, operator@example.invalid\nwrote:\n>>> Please roll a splicer\n>>> 30 Test Ln Elgin, SC 29045\n>>> Get Outlook for iOS"
+        self.assertIn("30 Test Ln",op.formats.incident_text(body))
+
+    def test_contact_details_do_not_replace_the_incident(self):
+        examples = [
+            ("FW: Node 100% down", "Please respond to this event at 155 Example Way, Chapin, SC and update this email.\n"
+             "Thanks.\nConstruction Coordinator\n850 Business Rd, Florence SC", "155 Example Way","Chapin"),
+            ("FW: DOWN FIBER @ 230 Sample Dr Aiken SC", "Project Manager: 555\nAddress: 170 Office Center Dr Florence, SC\n"
+             "From: crew@spectrum.com\nSubject: DOWN FIBER\n230 Sample Dr, Aiken, SC 29803","230 Sample Dr","Aiken"),
+            ("FW: Node 100% down","No site yet.\nRespectfully\nOffice: 555\nAddress: 120 Contact Rd Florence SC","",""),
+        ]
+        for subject, body, street, city in examples:
+            with self.subTest(street=street):
+                item = op.parse(mail(subject,body),[])
+                self.assertEqual((item['address'],item['city']),(street,city))
 
     def test_explicit_enterprise_town(self):
         m = mail("FW: [EXTERNAL] PID 7999999 - 201 Sample Rd, Society Hill 29593",

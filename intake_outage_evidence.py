@@ -151,6 +151,10 @@ def forwarded_outage(message, attachments, documents):
         return None
     body, envelope, routing, requests, untrimmed, handoff = parts
     direct = ' '.join((handoff if internal else assignments.current(message)[0]).split())
+    # Outlook's HTML version of the coordinator signature can omit the
+    # separator that appears in a text copy. Its office is never a second site.
+    direct = re.split(r'\bGraycliff\s+Enterprises?\s+Solutions\b|\bCommunications\s*&\s*Broadband\s+Services\b',
+                      direct, maxsplit=1, flags=re.I)[0].strip()
     if internal and not re.search(r'\b(?:please roll|need a splicer|another no light)\b',direct,re.I):
         return None
     first, prior = _current_request(' '.join(requests[0].split()),attachments)

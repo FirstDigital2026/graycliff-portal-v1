@@ -1504,23 +1504,33 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
         # Incident emails frequently have no PID and put the site only in the body.
         # Require a full location with city/state; exclude known signature offices.
         pattern=r'\b(\d{1,6}\s+[A-Za-z0-9 .#\'-]{2,65}?\s(?:RD|ROAD|ST|STREET|AVE|AVENUE|DR|DRIVE|CT|COURT|LN|LANE|HWY|HIGHWAY))\.?\s*(?:NE|NW|SE|SW)?[, ]+([A-Za-z ]{2,30})[, ]+SC\b'
+        locations = formats.incident_text(body)
         # A single explicitly identified MST service site outranks affected homes.
         mst_sites={}
-        for mst in re.finditer(r'\bMST\s+(?:feeding|(?:service\s+)?address\s*[:=-]|(?:located\s+)?at)\s*'+pattern,body,re.I):
+        for mst in re.finditer(r'\bMST\s+(?:feeding|(?:service\s+)?address\s*[:=-]|(?:located\s+)?at)\s*'+pattern,locations,re.I):
             street,city=mst.group(1).strip(),mst.group(2).strip()
             mst_sites[normalized_address(street)]=(street,city)
-        destination=formats.dispatch_site(body)
+        destination=formats.dispatch_site(locations)
         if destination:
             parsed.address,parsed.city=destination
         elif len(mst_sites)==1:
             parsed.address,parsed.city=next(iter(mst_sites.values()))
         elif len(mst_sites)>1:
             raise ValueError('Multiple explicit MST service sites. Office review is required.')
-        parsed.address,parsed.city=next(iter(explicit_sites.values())) if len(explicit_sites:={normalized_address(m.group(1).strip()):(m.group(1).strip(),m.group(2).strip()) for m in re.finditer(r'\bAddress\s*:\s*'+pattern,body,re.I)})==1 else ('','') if len(explicit_sites)>1 else (parsed.address,parsed.city); sites={}
-        for found in re.finditer(pattern,body,re.I):
+        offices = {'170pontiaccenterdr','3998claussenroad','3235scashuadr'}
+        explicit_sites = {normalized_address(m[1]):(m[1].strip(),m[2].strip())
+                          for m in re.finditer(r'\bAddress\s*:\s*'+pattern,locations,re.I)
+                          if re.sub(r'[^a-z0-9]','',m[1].lower()) not in offices}
+        if not destination and not mst_sites:
+            if len(explicit_sites)==1:
+                parsed.address,parsed.city=next(iter(explicit_sites.values()))
+            elif len(explicit_sites)>1:
+                raise ValueError('Incident email contains multiple possible sites. Office review is required.')
+        sites={}
+        for found in re.finditer(pattern,locations,re.I):
             street,city=found.group(1).strip(),found.group(2).strip()
             compact=re.sub(r'[^a-z0-9]','',street.lower())
-            if compact in {'170pontiaccenterdr','3998claussenroad','3235scashuadr'}:
+            if compact in offices:
                 continue
             if parsed.address and re.sub(r'[^a-z0-9]','',parsed.address.lower())!=compact:
                 continue
@@ -2055,6 +2065,11 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                 raise ValueError('The issued order conflicts with an existing job identifier.')
     else:
         assignments.validate_new_light_forward(message, item)
+        if assignments.trusted(message) and '_review_target' not in item:
+            instruction, handoff = assignments.current(message)
+            if (assignments.withheld_instruction(item['subject']+' '+instruction)
+                    or (not instruction and assignments.withheld_instruction(handoff))):
+                raise ValueError('A duplicate or withheld request cannot start a new job.')
         if assignments.trusted(message) and (item.get('wo') or re.search(r'\bNTP\b',item['subject'],re.I)):
             instruction, handoff = assignments.current(message)
             if re.search(r'\b(?:you (?:have )?(?:already )?(?:done|completed)|'
