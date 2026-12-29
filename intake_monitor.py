@@ -35,6 +35,64 @@ def _setup(db):
             (job TEXT PRIMARY KEY, source TEXT NOT NULL, released REAL)""")
 
 
+def office_delivery_issues(db, *, limit=20):
+    """Local read only. Caller must enforce the office recipient's identity.
+
+    Never surface a sender, source key, message text or transport exception.
+    The delivery incident stays visible even if its own email also bounces.
+    """
+    limit=max(1,min(int(limit),100))
+    items=[]
+    with db() as c:
+        tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'intake_inspections' in tables and c.execute(
+                "SELECT 1 FROM intake_inspections WHERE key='incident:office-delivery'").fetchone():
+            items.append(dict(state='returned',kind='delivery',jobKey='',
+                              summary='An office alert was returned or delayed. Check delivery reports and the intake queue.'))
+        if not {'intake_office_alerts','intake_alert_attempts','intake_warnings'}<=tables:
+            return items
+        rows=c.execute("""WITH keys(k) AS (
+                SELECT key FROM intake_warnings UNION SELECT message_key FROM intake_alert_attempts)
+            SELECT k,a.state,COALESCE(NULLIF(w.job,''),t.job,'') FROM keys
+            LEFT JOIN intake_office_alerts a ON a.message_key=k
+            LEFT JOIN intake_alert_attempts t ON t.message_key=k
+            LEFT JOIN intake_warnings w ON w.key=k
+            WHERE COALESCE(a.state,'') NOT IN ('Verified in Sent Items','Superseded')
+              AND k NOT LIKE 'incident:office-delivery:%'
+              AND (COALESCE(a.state,'') NOT IN ('Sending','Accepted') OR COALESCE(t.started,0)<=?)
+            ORDER BY CASE WHEN k LIKE 'action:%' OR k LIKE 'dispatch:%' OR k LIKE 'technician:%' THEN 0 ELSE 1 END,
+                     COALESCE(t.started,w.checked) DESC,k LIMIT ?""",(time.time()-180,limit-len(items)))
+        for key,state,job in rows:
+            kind='intake'
+            if key.startswith(('dispatch:','action:','technician:')):
+                kind='dispatch'
+            elif key.startswith('receipt:'):
+                kind='receipt'
+            elif key.startswith('delivery:'):
+                kind='delivery'
+            elif re.fullmatch('[0-9a-f]{64}',key):
+                kind='review'
+            if state=='Rejected':
+                label,summary='rejected','Outlook rejected an office alert. Check the current intake status.'
+            elif state:
+                label,summary='unverified','Office alert delivery is unconfirmed. Check Sent Items and the current job.'
+            else:
+                label,summary='pending','An office alert is waiting to send. Check the intake queue.'
+            if not re.fullmatch(r'(florence|columbia):[0-9]+',job):
+                job=''
+            items.append(dict(state=label,kind=kind,jobKey=job,summary=summary))
+    return items
+
+
+def _retire(c,key):
+    # Never re-post a definitively rejected alert after its condition clears.
+    # Uncertain sends remain available for reconciliation, never a second POST.
+    c.execute("UPDATE intake_office_alerts SET state='Superseded' WHERE message_key=? AND state='Rejected'",(key,))
+    c.execute("""DELETE FROM intake_warnings WHERE key=? AND NOT EXISTS (
+              SELECT 1 FROM intake_office_alerts WHERE message_key=? AND state IN
+              ('Sending','Accepted','Delivery could not be confirmed'))""",(key,key))
+
+
 def _conditions(db,group,problems):
     """Alert once until resolution. A recurrence is a different incident."""
     prefix=group+'/'
@@ -44,18 +102,23 @@ def _conditions(db,group,problems):
         for key,(subject,reason,job) in problems.items():
             name=prefix+key
             active.discard(name)
-            old=c.execute('SELECT generation,active FROM intake_conditions WHERE name=?',(name,)).fetchone()
+            old=c.execute('SELECT generation,active,warning FROM intake_conditions WHERE name=?',(name,)).fetchone()
             if old and old[1]:
-                continue
-            generation=old[0]+1 if old else 1
-            warning=key if generation==1 else key+':repeat:'+str(generation)
-            c.execute('INSERT OR REPLACE INTO intake_conditions VALUES (?,?,1,?)',(name,generation,warning))
-            c.execute('INSERT OR IGNORE INTO intake_warnings(key,subject,reason,job) VALUES (?,?,?,?)',
-                      (warning,str(subject or '')[:250],reason[:450],job))
+                warning=old[2]
+            else:
+                generation=old[0]+1 if old else 1
+                warning=key if generation==1 else key+':repeat:'+str(generation)
+                c.execute('INSERT OR REPLACE INTO intake_conditions VALUES (?,?,1,?)',(name,generation,warning))
+                c.execute('INSERT OR IGNORE INTO intake_warnings(key,subject,reason,job) VALUES (?,?,?,?)',
+                          (warning,str(subject or '')[:250],reason[:450],job))
+            if group=='assignment':
+                # A missing assignee can become a phone verification issue
+                # with the same source, even before the first board scan.
+                c.execute('UPDATE intake_warnings SET subject=?,reason=?,job=? WHERE key=?',
+                          (str(subject or '')[:250],reason[:450],job,warning))
         for name in active:
-            # Cancel only unclaimed reminders. Preserve any uncertain transport.
-            c.execute('''DELETE FROM intake_warnings WHERE checked=0 AND key IN
-                         (SELECT warning FROM intake_conditions WHERE name=?)''',(name,))
+            warning=c.execute('SELECT warning FROM intake_conditions WHERE name=?',(name,)).fetchone()[0]
+            _retire(c,warning)
             c.execute('UPDATE intake_conditions SET active=0 WHERE name=?',(name,))
 
 
@@ -65,11 +128,39 @@ def _warn(db,key,subject,reason,job=''):
                   (key,str(subject or '')[:250],str(reason)[:450],job))
 
 
-def _deliver(db,token,key,stats):
+def _dispatch_current(c,key,job,reason,jobs):
+    """Only a full board scan can validate a delayed dispatch instruction."""
+    values=jobs.get(job)
+    if not values:
+        return False
+    v=values[0]
+    status=_norm(v.get('Status'))
+    if (v.get('Date Completed') or v.get('Portal Original Job Key')
+            or _norm(v.get('Archived')) in ('true','yes','1','checked')
+            or status in ('deleted','archived','dismissed')):
+        return False
+    # Other action alerts include legitimate hold/release instructions.
+    assignment=(key.startswith(('dispatch:','technician:')) or
+                re.search('outage saved unassigned|outage assignment is missing|phone (?:delivery|alert|acceptance)',reason,re.I))
+    if not assignment:
+        return status=='on hold' or receipts._active(job.split(':')[0],v)
+    if not receipts._active(job.split(':')[0],v) or status=='hold':
+        return False
+    return bool(c.execute("""SELECT 1 FROM intake_conditions WHERE active=1 AND
+                            name LIKE 'assignment/%' AND warning=?""",(key,)).fetchone())
+
+
+def _deliver(db,token,key,stats,*,jobs=None,initial=False):
     # Claim this attempt before remote I/O. A second worker cannot start a
     # parallel send. Uncertain outcomes only get read-only Sent Items checks.
     with db() as c:
         now=time.time()
+        dispatch=key.startswith(('action:','dispatch:','technician:'))
+        if dispatch and jobs is None:
+            row=c.execute("""SELECT w.checked, a.state FROM intake_warnings w LEFT JOIN intake_office_alerts a
+                             ON a.message_key=w.key WHERE w.key=?""",(key,)).fetchone()
+            if not row or (row[1] in (None,'Rejected') and not (initial and row[0]==0 and not row[1])):
+                return
         if not c.execute('UPDATE intake_warnings SET checked=? WHERE key=? AND checked<?',
                          (now,key,now-180)).rowcount:
             return
@@ -82,10 +173,23 @@ def _deliver(db,token,key,stats):
     if state=='Verified in Sent Items':
         with db() as c:
             c.execute('DELETE FROM intake_warnings WHERE key=?',(key,))
+    elif state=='Superseded':
+        with db() as c:
+            _retire(c,key)
     elif not state or state=='Rejected':
-        result=alerts.notify(db,token,key,subject,reason,job_key=job)
+        if dispatch and jobs is not None:
+            with db() as c:
+                if not _dispatch_current(c,key,job,reason,jobs):
+                    _retire(c,key)
+                    return
+        result=alerts.notify(db,token,key,subject,reason,job_key=job,retry_verified=state=='Rejected')
         if result=='Accepted':
             stats['officeAlertsSent']=stats.get('officeAlertsSent',0)+1
+    elif state in ('Sending','Accepted'):
+        with db() as c:
+            c.execute("""UPDATE intake_office_alerts SET state='Delivery could not be confirmed'
+                         WHERE message_key=? AND state=? AND NOT EXISTS
+                         (SELECT 1 FROM intake_alert_attempts WHERE message_key=? AND started>?)""",(key,state,key,now-180))
 
 
 def report(db,token,stats,key,subject,reason,job=''):
@@ -93,25 +197,34 @@ def report(db,token,stats,key,subject,reason,job=''):
         _setup(db)
         _warn(db,key,subject,reason,job)
         if token:
-            _deliver(db,token,key,stats)
+            _deliver(db,token,key,stats,initial=True)
     except Exception:
         stats['alertCheckErrors']=stats.get('alertCheckErrors',0)+1
 
 
-def _flush(db,token,stats):
+def _flush(db,token,stats,*,jobs=None):
     with db() as c:
+        # A worker can stop after reserving a direct alert and before the
+        # ledger is updated. Reconcile even when no warning was ever queued.
+        c.execute("""INSERT OR IGNORE INTO intake_warnings(key,subject,reason,job,checked)
+                     SELECT a.message_key,'Office alert','Confirm delivery in Sent Items.',COALESCE(t.job,''),COALESCE(t.started,0)
+                     FROM intake_office_alerts a LEFT JOIN intake_alert_attempts t ON a.message_key=t.message_key
+                     WHERE a.state IN ('Sending','Delivery could not be confirmed')
+                        OR (a.state='Accepted' AND t.message_key IS NOT NULL)""")
         keys=c.execute('''SELECT w.key FROM intake_warnings w
                  LEFT JOIN intake_office_alerts a ON w.key=a.message_key
-                 WHERE w.checked<? AND COALESCE(a.state,'')!='Verified in Sent Items'
-                 ORDER BY w.checked,w.key LIMIT 12''',(time.time()-180,)).fetchall()
+                 WHERE w.checked<? AND COALESCE(a.state,'') NOT IN ('Verified in Sent Items','Superseded')
+                 AND (? OR COALESCE(a.state,'') NOT IN ('','Rejected') OR
+                     (w.key NOT LIKE 'action:%' AND w.key NOT LIKE 'dispatch:%' AND w.key NOT LIKE 'technician:%'))
+                 ORDER BY w.checked,w.key LIMIT 12''',(time.time()-180,jobs is not None)).fetchall()
     for key, in keys:
         try:
-            _deliver(db,token,key,stats)
+            _deliver(db,token,key,stats,jobs=jobs)
         except Exception:
             stats['alertCheckErrors']=stats.get('alertCheckErrors',0)+1
     with db() as c:
         c.execute("""DELETE FROM intake_warnings WHERE key IN
-                     (SELECT message_key FROM intake_office_alerts WHERE state='Verified in Sent Items')""")
+                     (SELECT message_key FROM intake_office_alerts WHERE state IN ('Verified in Sent Items','Superseded'))""")
         stats['officeAlertsPending']=c.execute('SELECT COUNT(*) FROM intake_warnings').fetchone()[0]
 
 
@@ -599,6 +712,7 @@ def _sweep(store,db,token,entries,since,now,stats):
                 stats['sourceCheckErrors']=stats.get('sourceCheckErrors',0)+1
     stats['duplicateLedger']=len(duplicate_ledger)
     _conditions(db,'ledger',duplicate_ledger)
+    return jobs
 
 
 def _prepare(db,stats,now):
@@ -630,6 +744,7 @@ def reconcile(store,db,token,sid,stats,*,at=None):
     import operations_intake as op
     now=at or datetime.now(timezone.utc)
     step='initialization'
+    jobs=None
     try:
         _prepare(db,stats,now)
         step='poll history'
@@ -672,7 +787,7 @@ def reconcile(store,db,token,sid,stats,*,at=None):
                     _warn(db,'receipt:'+issue['job_key'],'Job acknowledgment needs attention',
                           str(issue['state'])+'. '+issue['detail'],issue['job_key'])
                 step='mailbox and retained originals'
-                _sweep(store,db,token,entries,since,now,stats)
+                jobs=_sweep(store,db,token,entries,since,now,stats)
                 stats['watchChecked']=now.isoformat()
             else:
                 for name in ('watchChecked','rotationWarnings','receiptWarnings','inboundChecked','blankJobTitles',
@@ -687,6 +802,6 @@ def reconcile(store,db,token,sid,stats,*,at=None):
             _failure(stats,step,exc)
             _service(db,'verification','The independent mailbox, coverage or receipt check could not finish. Check the portal and mailbox.')
         step='office notifications'
-        _flush(db,token,stats)
+        _flush(db,token,stats,jobs=jobs)
     except Exception as exc:
         _failure(stats,step,exc)

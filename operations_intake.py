@@ -1303,8 +1303,12 @@ def morning_light_retry(fields, checked_at):
             or str(fields.get('Detail') or '').split(' Office alert:',1)[0] not in {BODY_DISPATCH_FORMAT_HOLD, LIGHT_RESOLUTION_HOLD, LOCATION_HOLD}):
         return False
     subject = str(fields.get('Subject') or '')
-    if not re.match(r'^(?:FW|FWD):', subject.strip(), re.I) or not light_forward_subject(subject):
+    if not re.match(r'^(?:FW|FWD):', subject.strip(), re.I):
         return False
+    if not light_forward_subject(subject):
+        return (str(fields.get('Detail','')).startswith(LIGHT_RESOLUTION_HOLD)
+                and bool(re.search(r'\bno[ -]light\b.*\btower\b',subject,re.I))
+                and recent_source(fields.get('Received At'),checked_at,minutes=60))
     try:
         received = datetime.fromisoformat(str(fields.get('Received At')).replace('Z', '+00:00'))
         return checked_at - timedelta(hours=24) <= received <= checked_at
@@ -1732,6 +1736,18 @@ def locate(store, item, linked=None):
             if match_address and crqid and existing_crq and crqid!=existing_crq and not (same_thread and may_correct_typed_id(v,item,'crq_id')):
                 raise GuardReview('This location already has a different CRQ. Review the maintenance event before linking.')
             existing_type = str(v.get('Portal Job Type') or ('CRQ' if re.search(r'\bCRQ',title+' '+str(v.get('Notes','')),re.I) else 'Standard'))
+            if item.get('_return_visit') and (match_address or match_pid or match_wo):
+                # A verified return to restore service is not the construction order.
+                # Do not split a linked thread, overwrite an unrelated job or guess a PID.
+                if not (match_pid and match_address and v.get('City') and item.get('city')
+                        and market in ('History',item['market']) and existing_type in ('Standard','Outage')):
+                    raise GuardReview('The return visit conflicts with an existing project or site.')
+                if existing_type=='Standard':
+                    if same_thread or str(v.get('Status','')).casefold() in ('on hold','canceled','cancelled'):
+                        raise GuardReview('Confirm the existing order before opening a return visit.')
+                    continue
+                if not same_thread and closed_job(market,v):
+                    raise GuardReview('A prior outage already exists for this return visit. Verify the new event.')
             if (incoming_incident and not existing_incident and not same_thread
                     and item.get('type')=='Outage' and (match_address or match_pid or match_wo)
                     and '_review_target' not in item):
@@ -1753,6 +1769,18 @@ def locate(store, item, linked=None):
                 if not has_job_identity(sheet,v):
                     raise GuardReview('The matching record has no job title. Verify the original before linking.')
                 found.append((market,sid,row,v))
+    if len(found)>1 and linked and any(row[1:3]==linked[1:3] for row in found):
+        # Follow-ups for an existing construction / service-return pair use
+        # their exact thread and matching PID, never just a shared address.
+        matches=[r for r in found if r[1:3]==linked[1:3]]
+        if (len(matches)==1 and len(found)==2 and len({r[0] for r in found})==1
+                and {r[3].get('Portal Job Type') for r in found}=={'Standard','Outage'}
+                and len({str(r[3].get('Portal Project ID') or '') for r in found})==1
+                and all(r[3].get('Portal Project ID') for r in found)
+                and any(str(r[3].get('Notes') or '').startswith('Service return.\n') for r in found)
+                and not (item.get('crq_id') or item.get('incident_id'))
+                and not (item.get('wo') and str(matches[0][3].get('Portal Work Order') or '')!=item['wo'])):
+            found=matches
     if ambiguous_site and not found:
         raise GuardReview('A different thread at this site has no confirmed incident number. Verify dispatch before linking.')
     if len(found)>1:
@@ -1869,6 +1897,11 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
         if tracking:
             return tracking
     linked = thread_match(store,message)
+    if not fillin and (allow_body_dispatch or morning_light_retry_detail==LIGHT_RESOLUTION_HOLD):
+        from intake_return_visit import recognize
+        if dispatch:=recognize(message,attachments,documents):
+            dispatch['email_deadline']={}
+            return dispatch
     if not linked and allow_body_dispatch and not fillin:
         from intake_outage_evidence import forwarded_outage
         from intake_site_recovery import recover_outage
@@ -2130,6 +2163,20 @@ def assign_on_call(store, market, values):
     return assign(store, market, values)
 
 
+def _assign_and_remember(store,market,values,item,db,source):
+    item['_office_action']=assign_on_call(store,market,values)
+    if not values.get('Portal Claimed By'):
+        return
+    expected={k:values.get(k) for k in ('Portal Claimed By','Assigned Technician','Portal Assigned At')}
+    item['_auto_assignment']=expected
+    if db is not None:
+        # A retry after a partial save must validate the original shift as well.
+        with db() as c:
+            c.execute('CREATE TABLE IF NOT EXISTS operations_meta (key TEXT PRIMARY KEY, value TEXT)')
+            c.execute('INSERT OR REPLACE INTO operations_meta VALUES (?,?)',
+                      ('auto_shift:'+source,json.dumps(expected)))
+
+
 def save_job_row(store, message, item, key, state, db, retry_db=None):
     state.pop("acknowledgment",None)
     if db is not None or retry_db is not None:
@@ -2139,6 +2186,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     found = locate(store,item,linked)
     pending = bool(item.get('_pending_order'))
     escalation = item.get('_outage_reply')
+    item.pop('_auto_assignment',None)
     item.pop('_alert_source',None)
     item.pop('_office_action',None)
     if escalation:
@@ -2293,7 +2341,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         values['Portal Incident ID'] = 'EV-'+hashlib.sha256(key.encode()).hexdigest()[:12].upper()
         if (not any(old.get(k) for k in ('Portal Claimed By','Assigned Technician','Portal Assigned At'))
                 and str(old.get('Status') or '').strip().lower() not in ('assigned','in progress')):
-            item['_office_action'] = assign_on_call(store,market,values)
+            _assign_and_remember(store,market,values,item,retry_db or db,escalation[2] if escalation else key)
             if values.get('Portal Claimed By'):
                 item['_alert_source'] = escalation[2]
     if escalation or not row or not old.get('Portal Job Type'):
@@ -2358,6 +2406,9 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             values.update({'Task Name':(item['pid']+' · ' if item['pid'] else '')+item['address'],
                            'City':item['city'],'Portal Intake Key':key,'Portal Incident ID':incident,
                            'Notes':'Email intake: '+item['subject']+planning_note+'\n'+item['body'][:3000]})
+            if item.get('_return_visit'):
+                values['Notes']='Service return.\n'+values['Notes']
+                values['Task Name']+=' · No light return visit'
             if pending:
                 if item.get('_survey_corrected'):
                     item['_office_action'] = ('Office hold saved. The survey corrected the typed site to '
@@ -2374,7 +2425,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                                    'Awaiting written release from Graycliff before scheduling or dispatch.',
                                'Notes':'On hold. '+item['_pending_reason']+'\n'+values['Notes']})
             if jobtype=='Outage' and not item.get('_defer_on_call'):
-                item['_office_action'] = assign_on_call(store,market,values)
+                _assign_and_remember(store,market,values,item,retry_db or db,escalation[2] if escalation else key)
             row = create_job_once(store, sid, values, key, db if (
                 db is not None and retry_db is None and '_review_target' not in item and not message.get('_separate_packet')) else None)
             state['_saved_job_key'] = market.lower()+':'+str(row['id'])
@@ -2689,7 +2740,7 @@ def seed_imported_threads(store, token, folder, db):
     with db() as connection:
         connection.execute("INSERT OR REPLACE INTO operations_meta VALUES ('thread_seed_v2','done')")
 
-def notify_import_assignment(store,jobkey,message_key,db=None):
+def notify_import_assignment(store,jobkey,message_key,db=None,*,expected=None):
     # Only the original email creating this job may notify its automatic assignee.
     # The signed portal endpoint records a durable per-assignment receipt before
     # sending, so retries cannot repeat a phone alert after an uncertain response.
@@ -2698,14 +2749,27 @@ def notify_import_assignment(store,jobkey,message_key,db=None):
     if not market:return None
     sheet=store.get_sheet(AREA[market],force=True)
     rows=[r for r in sheet.get('rows',[]) if str(r['id'])==rid]
-    if len(rows)!=1:return None
-    v=vals(sheet,rows[0])
-    if str(v.get('Portal Intake Key',''))!=message_key or not v.get('Portal Claimed By'):return None
+    if expected is None and db is not None:
+        with db() as c:
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operations_meta'").fetchone():
+                saved=c.execute('SELECT value FROM operations_meta WHERE key=?',('auto_shift:'+message_key,)).fetchone()
+                if saved:
+                    expected=json.loads(saved[0])
+    v=vals(sheet,rows[0]) if len(rows)==1 else {}
+    if str(v.get('Portal Intake Key',''))!=message_key or not v.get('Portal Claimed By'):
+        if expected is not None:
+            return {'state':'NEEDS_ATTENTION','detail':'Job or assignment changed before notification. Confirm the current technician.', 'checkShift':True}
+        return None
     from intake_receipt import _active
     if (not _active(area,v) or v.get('Date Completed') or not has_job_identity(sheet,v)
             or str(v.get('Archived') or '').strip().casefold() in ('true','yes','1')
             or re.search(r'\b(?:hold|archived|deleted)\b',str(v.get('Status') or ''),re.I)):
         return {'state':'NEEDS_ATTENTION','detail':'Job changed before phone notification. Verify its current status.'}
+    if expected is not None:
+        from intake_coverage import automatic_dispatch_issue
+        problem=automatic_dispatch_issue(store,market,expected,v)
+        if problem:
+            return {'state':'NEEDS_ATTENTION','detail':problem,'checkShift':True}
     try:
         from mail_automation import bridge
         result=bridge(store,'POST','/fdgc/v1/assignment-alert',{'jobKey':jobkey})
@@ -3296,12 +3360,14 @@ def run(store, db, *, monitor_intake=False):
                     if not reply_job and not item.get('_pending_order') and not item.get('_suppress_dispatch') and key not in scope_recovery_keys:
                         try:
                             source=item.get('_alert_source') or key
-                            phone = (notify_import_assignment(store,jobkey,source,db) if monitor_intake else
-                                     notify_import_assignment(store,jobkey,source))
+                            options={'expected':item['_auto_assignment']} if '_auto_assignment' in item else {}
+                            phone = (notify_import_assignment(store,jobkey,source,db,**options) if monitor_intake else
+                                     notify_import_assignment(store,jobkey,source,**options))
                             if phone:
                                 detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
                                 if str(phone.get('state','')).upper() not in ('ACCEPTED','SUPERSEDED','SENT','VERIFIED_SENT'):
                                     item['_office_action'] = ' '.join(filter(None,[item.get('_office_action'),
+                                        phone['detail'] if phone.get('checkShift') else
                                         'Phone delivery needs confirmation. Contact the technician.']))
                         except Exception:
                             item['_office_action'] = ' '.join(filter(None,[item.get('_office_action'),

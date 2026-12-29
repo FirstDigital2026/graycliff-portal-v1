@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import re
+import time
 from email import policy
 from email.message import EmailMessage
 from email.utils import formatdate
@@ -14,11 +15,14 @@ import graph_import as graph
 
 RECIPIENT = 'jason.mosqueda@firstdigitalsc.com'
 PORTAL = 'https://firstdigitalsc.com/graycliff-office/'
+MAX_ATTEMPTS = 3
 
 
 def initialize(db):
     with db() as connection:
         connection.execute('CREATE TABLE IF NOT EXISTS intake_office_alerts (message_key TEXT PRIMARY KEY, state TEXT NOT NULL)')
+        connection.execute('''CREATE TABLE IF NOT EXISTS intake_alert_attempts
+            (message_key TEXT PRIMARY KEY, started REAL NOT NULL, attempts INTEGER NOT NULL, job TEXT NOT NULL)''')
 
 
 def alert_id(key):
@@ -57,14 +61,23 @@ def status(db, key, token=None):
     return state
 
 
-def notify(db, token, key, subject, reason, *, regular=False, job_key=''):
+def notify(db, token, key, subject, reason, *, regular=False, job_key='', retry_verified=False):
     """Reserve one internal alert per source before asking Outlook to send it."""
     initialize(db)
     with db() as connection:
         inserted = connection.execute('INSERT OR IGNORE INTO intake_office_alerts VALUES (?, ?)',
                                       (key, 'Sending')).rowcount
-        if not inserted:
-            inserted = connection.execute("UPDATE intake_office_alerts SET state='Sending' WHERE message_key=? AND state='Rejected'",(key,)).rowcount
+        if not inserted and retry_verified:
+            # Only the outbox can authorize another POST after a definitive
+            # rejection, a fresh Sent Items check and a still-current problem.
+            inserted = connection.execute("""UPDATE intake_office_alerts SET state='Sending'
+                WHERE message_key=? AND state='Rejected' AND NOT EXISTS
+                (SELECT 1 FROM intake_alert_attempts WHERE message_key=? AND attempts>=?)""",
+                (key,key,MAX_ATTEMPTS)).rowcount
+        if inserted:
+            connection.execute("""INSERT INTO intake_alert_attempts VALUES (?,?,1,?)
+                ON CONFLICT(message_key) DO UPDATE SET attempts=attempts+1,started=excluded.started,job=excluded.job""",
+                (key,time.time(),job_key or ''))
     if not inserted:
         return None
     title = 'Graycliff assignment queued as Regular' if regular else 'Graycliff assignment needs office action'
@@ -93,5 +106,5 @@ def notify(db, token, key, subject, reason, *, regular=False, job_key=''):
         rejected = isinstance(failure, HTTPError) and failure.code in (400,401,403,404,413,415,422,429)
         state = 'Rejected' if rejected else 'Delivery could not be confirmed'
     with db() as connection:
-        connection.execute('UPDATE intake_office_alerts SET state=? WHERE message_key=?', (state,key))
+        connection.execute("UPDATE intake_office_alerts SET state=? WHERE message_key=? AND state='Sending'", (state,key))
     return state
