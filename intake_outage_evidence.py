@@ -23,6 +23,7 @@ _HOLD = re.compile(r"\b(?:if (?:approved|needed|necessary)|should we|whether|may
                    r"(?! (?:via|using) (?:a )?(?:splitter|temp(?:orary)?)))\b",re.I)
 _PID = re.compile(r'\b(?:PID|PRISM|P(?=\s*#))(?:\s+(?:ID|for billing))?[\s|:#=-]*(\d{7,12})\b', re.I)
 _SIG = re.compile(r'(?im)^[ \t]*(?:(?:best |kind )?regards\b|thanks\b|thank you\b|'
+                  r'[A-Z][A-Z .\x27-]{1,55},\s*Construction Coordinator(?:[ \t]+(?:II?I?|IV))?[ \t]*(?:$|[+(]?\d{3})|'
                   r'respectfully\b|get outlook for|sent from my|important:|(?:office|mobile|fax|phone|signature)'
                   r'(?: address)?\s*:|(?:[^\n|]{1,75})\|\s*(?:construction|manager|supervisor|field|'
                   r'engineer|maintenance|coordinator)\b|the contents of this e-mail|(?:\*\s*){3}|on .+ wrote:|>)')
@@ -108,6 +109,11 @@ def _site_key(match):
 def _current_request(value, attachments):
     """Do not attach a previous build's PID to a fresh fault at that site."""
     value = re.sub(r'\bneed to get this resolved\b','need to fix this',value,flags=re.I)
+    # Flattened Outlook tables can turn a zero-dollar amount and the next
+    # column heading into a fictional street. Preserve the actual field value.
+    if re.search(r'\bSurvey Info\b',value,re.I):
+        value = re.sub(r'\bTotal Project Cost:\s*\$?0(?:\.00)?\s+Cross Street:',
+                       '| Cross Street:',value,flags=re.I)
     prior = re.search(r'\bhad a project,\s*PID (\d{7,12}),\s*for (.+?) that was completed on '
                       r'\d{1,2}/\d{1,2}/\d{2,4}\b', value, re.I)
     if (prior and _SITE.fullmatch(prior[2]) and re.search(r'\bplease investigate this no light\b',value,re.I)
