@@ -279,14 +279,24 @@ class SmartsheetClient:
                 raise SmartsheetError("Invalid row attachment response.")
             batch = payload["data"]
             try:
+                for field in ("pageNumber", "totalCount", "pageSize", "totalPages"):
+                    if field in payload and not str(payload[field]).isdecimal():
+                        raise ValueError("Expected a nonnegative integer.")
                 reported = int(payload.get("pageNumber", page))
                 count = int(payload["totalCount"]) if "totalCount" in payload else total
                 size = int(payload.get("pageSize", 100))
                 last = int(payload["totalPages"]) if "totalPages" in payload else pages
             except (TypeError, ValueError) as exc:
                 raise SmartsheetError("Invalid attachment pagination.") from exc
+            # An empty new row can be reported as page zero of zero, even
+            # when page one was requested. Never accept this on a later page.
+            if (page == 1 and not batch and reported in (0, 1)
+                    and ((count == 0 and last in (None, 0, 1))
+                         or (count is None and last == 0))):
+                return []
             if (reported != page or size < 1 or total is not None and count != total
-                    or pages is not None and last != pages):
+                    or pages is not None and last != pages
+                    or last is not None and (last < page or page > 1 and not batch)):
                 raise SmartsheetError("Attachment pagination changed during retrieval.")
             total, pages = count, last
             for attachment in batch:

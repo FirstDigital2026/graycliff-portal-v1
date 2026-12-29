@@ -3153,6 +3153,12 @@ def run(store, db, *, monitor_intake=False):
         withdrawn = withdrawals([vals(ledger,r) for r in ledger.get('rows',[])])
         from intake_direct import screen_run, conflict, check_direct
         direct_run = screen_run(store,db,token,sid,stats,incoming,at=checked_at) if monitor_intake else None
+        if monitor_intake:
+            from intake_source_resume import resume
+            try:
+                resume(store,db,token,sid,failed,imported,held_states,checked_at,stats,direct_run)
+            except Exception:
+                stats['sourceScanDeferred'] = 1
         attempted = set()
         for message in reversed(messages):
             key = hashlib.sha256(str(message.get('internetMessageId') or message['id']).encode()).hexdigest()
