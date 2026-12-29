@@ -121,6 +121,14 @@ def pending_order(message, attachments, documents, category):
             raise ValueError(_REVIEW)
         authority = {}
         reason = 'Awaiting funding approval and the NTP.'
+    corrected = False
+    if funding and not held:
+        from intake_map_image import held_survey
+        survey = held_survey(attachments, documents, address, city, state, _site_key)
+        if survey:
+            corrected = address != survey['address']
+            address = survey['address']
+            authority = survey
     # Include FWM drawings in the same conflict checks as named design maps.
     plans = [('map '+name if re.search(r'\bFWM\b', name.replace('_', ' '), re.I) else name, content)
              for name, content in documents]
@@ -137,4 +145,5 @@ def pending_order(message, attachments, documents, category):
     return dict(pid=authority.get('pid', ''), wo=authority.get('wo', ''), address=address,
                 city=city, market=market, type='Standard', subject=subject, body=graph._plain_text(raw),
                 crq_id='', incident_id='', ntp_due='', printed_identifiers=authority,
-                verified_work_package=True, _pending_order=True, _pending_reason=reason)
+                verified_work_package=True, _pending_order=True, _pending_reason=reason,
+                _survey_corrected=corrected)

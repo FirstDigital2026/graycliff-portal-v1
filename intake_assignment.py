@@ -14,6 +14,10 @@ def trusted(message):
 
 
 def job_mailbox(message):
+    if message.get('_direct_request'):
+        from intake_direct import authorized
+        if authorized(message):
+            return True
     return any(str((r.get('emailAddress') or {}).get('address', '')).casefold() == 'graycliffjobs@firstdigitalsc.com'
                for field in ('toRecipients', 'ccRecipients') for r in (message.get(field) or []))
 

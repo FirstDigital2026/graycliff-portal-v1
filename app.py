@@ -1272,6 +1272,48 @@ def start_scheduler() -> None:
 init_db()
 start_scheduler()
 
+if os.getenv('GRAYCLIFF_INTAKE_REPLAY', '').strip():
+    def run_selected_diagnostic():
+        import subprocess
+        import sys
+        from datetime import timezone
+        import intake_replay
+        try:
+            intake_replay.config(os.environ[intake_replay.SETTING],datetime.now(timezone.utc))
+            subprocess.Popen([sys.executable, '-B', str(Path(intake_replay.__file__).resolve())],
+                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+        except Exception:
+            print('Replay disabled: invalid selection or unavailable process.',flush=True)
+    run_selected_diagnostic()
+
+
+
+def run_selected_repairs():
+    from mail_automation import OWNER_SERVICE
+    if os.environ.get('RENDER_SERVICE_ID')!=OWNER_SERVICE:
+        return
+    import traceback
+    import re
+    import intake_phase_copy
+    import intake_archive
+    for env,task in (('GRAYCLIFF_PHASE_RECOVERY',intake_phase_copy),('GRAYCLIFF_ARCHIVE_RECOVERY',intake_archive)):
+        selection=os.environ.get(env,'').strip()
+        if not selection:
+            continue
+        try:
+            result=task.run(store,db,selection)
+            print('Intake verification',task.__name__,'verified',result['verified'],'moved',result.get('moved',0),
+                  'attachments',result.get('attachments',0),flush=True)
+        except Exception as exc:
+            cause=exc.__context__ or exc
+            frames=[f.lineno for f in traceback.extract_tb(cause.__traceback__) if f.filename.endswith(task.__name__+'.py')]
+            code=re.search(r'\b(4\d\d|5\d\d|[1-9]\d{3})\b',str(cause)) if isinstance(cause,SmartsheetError) else None
+            print('Intake verification stopped',task.__name__,type(cause).__name__,frames,code[1] if code else '',flush=True)
+
+
+if os.environ.get('GRAYCLIFF_PHASE_RECOVERY') or os.environ.get('GRAYCLIFF_ARCHIVE_RECOVERY'):
+    threading.Thread(target=run_selected_repairs,daemon=True).start()
+
 
 @app.route("/healthz")
 def healthz():

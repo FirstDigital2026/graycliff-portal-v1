@@ -1702,6 +1702,9 @@ def locate(store, item, linked=None):
             if match_pid or match_wo or match_address or match_crq or match_incident:
                 found.append((market,sid,row,v))
     if len(found)>1:
+        from intake_guards import phase_matches
+        found = phase_matches(found, item, linked)
+    if len(found)>1:
         raise ValueError('Multiple existing jobs match this identifier. Review before changing a job.')
     return found[0] if found else None
 
@@ -1951,7 +1954,8 @@ def original_before_write(token, message):
 
 
 def save_message(store, token, message, item, attachments, key, state, db=None, retry_db=None):
-    if (db is not None or retry_db is not None) and '_review_target' not in item and not message.get('_separate_packet'):
+    from intake_direct import authorized
+    if (db is not None or retry_db is not None) and '_review_target' not in item and not message.get('_separate_packet') and not authorized(message):
         message = dict(message, _original_mime=original_before_write(token, message))
     with JOB_WRITE_GUARD:
         market, sid, row, jobtype, closed = save_job_row(store, message, item, key, state, db, retry_db)
@@ -1977,7 +1981,7 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
         except Exception:
             ensure_columns(store,sid,['Portal Project Setup Review'])
             write(store,sid,{'Portal Project Setup Review':'Project sheet/form setup needs office review; open Office project setup to retry.'},row['id'])
-    if market!='History' and not item.get('_pending_order'):
+    if market!='History' and not item.get('_pending_order') and not item.get('_suppress_dispatch'):
         # Nonfinancial details and safe field documents are separate from the
         # retained original NTP/email. A document problem must not suppress dispatch.
         try:
@@ -1993,7 +1997,7 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
     # Preserve that existing workflow: an incoming email is source material,
     # not a field completion comment. Its full body and images are in the .eml
     # and extracted attachments above, with its receipt in the intake ledger.
-    if db is not None and not item.get('_pending_order'):
+    if db is not None and not item.get('_pending_order') and not item.get('_suppress_dispatch'):
         import intake_receipt
         options = {'separate':True} if message.get('_separate_packet') else {}
         state['acknowledgment']=intake_receipt.finish(store,db,token,jobkey,key,**options)
@@ -2133,6 +2137,10 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                     or (old_wo and item.get('wo') and old_wo != item['wo'])):
                 raise ValueError('The issued order conflicts with an existing job identifier.')
     else:
+        from intake_changes import validate_new
+        validate_new(message, item)
+        from intake_guards import check_withdrawal
+        check_withdrawal(message, item, key)
         assignments.validate_new_light_forward(message, item)
         if not pending and assignments.trusted(message) and '_review_target' not in item:
             instruction = assignments.cover_note(message)
@@ -2219,6 +2227,13 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     if jobtype=='CRQ' and item.get('planned_date') and not closed and newer and not old.get('Portal Planning Audit') and not old.get('Portal Office Due Date'):
         values.update({'Portal Planned Date':item['planned_date'],'Due Date':item['planned_date'],'Portal Work Shift':item.get('work_shift') or old.get('Portal Work Shift') or 'Night'})
         ensure_columns(store,sid,['Portal Planned Date','Portal Work Shift'])
+    if row and not pending:
+        from intake_changes import apply_followup
+        apply_followup(message,old,item,values,same_thread=bool(linked),closed=closed)
+        if values.get('Status')=='On hold':
+            ensure_columns(store,sid,['Portal Hold Reason','Portal Hold Waiting'])
+        if 'Portal Planned Date' in values:
+            ensure_columns(store,sid,['Portal Planned Date','Portal Work Shift'])
     thread=str(message.get('conversationId') or '')
     try:
         threads=json.loads(str(old.get('Portal Email Threads') or '[]'))
@@ -2245,6 +2260,9 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                            'City':item['city'],'Portal Intake Key':key,'Portal Incident ID':incident,
                            'Notes':'Email intake: '+item['subject']+planning_note+'\n'+item['body'][:3000]})
             if pending:
+                if item.get('_survey_corrected'):
+                    item['_office_action'] = ('Office hold saved. The survey corrected the typed site to '
+                                              +str(item['address'])+'. Verify the drawing and release before dispatch.')
                 if item['_pending_reason']=='Awaiting funding approval and the NTP.' and not item.get('pid'):
                     # A road label can corroborate a held request but cannot
                     # verify a house number printed inside a raster title block.
@@ -2572,7 +2590,7 @@ def seed_imported_threads(store, token, folder, db):
     with db() as connection:
         connection.execute("INSERT OR REPLACE INTO operations_meta VALUES ('thread_seed_v2','done')")
 
-def notify_import_assignment(store,jobkey,message_key):
+def notify_import_assignment(store,jobkey,message_key,db=None):
     # Only the original email creating this job may notify its automatic assignee.
     # The signed portal endpoint records a durable per-assignment receipt before
     # sending, so retries cannot repeat a phone alert after an uncertain response.
@@ -2586,7 +2604,13 @@ def notify_import_assignment(store,jobkey,message_key):
     if str(v.get('Portal Intake Key',''))!=message_key or not v.get('Portal Claimed By'):return None
     try:
         from mail_automation import bridge
-        return bridge(store,'POST','/fdgc/v1/assignment-alert',{'jobKey':jobkey})
+        result=bridge(store,'POST','/fdgc/v1/assignment-alert',{'jobKey':jobkey})
+        if db is not None:
+            from intake_monitor import record_dispatch
+            issue=record_dispatch(db,jobkey,message_key,v,result)
+            if issue:
+                return {'state':'NEEDS_ATTENTION','detail':issue}
+        return result
     except Exception:
         return {'state':'NEEDS_ATTENTION','detail':'Assignment saved; phone notification could not be confirmed. Check phone delivery in System checks and contact the technician.'}
 
@@ -2923,6 +2947,10 @@ def run(store, db, *, monitor_intake=False):
             messages = list(reversed(retry_messages)) + messages
             if prewrite and all(message.get('receivedDateTime') for message in messages):
                 messages.sort(key=lambda message: message['receivedDateTime'], reverse=True)
+        from intake_guards import withdrawals, Withdrawn
+        from intake_changes import PassiveReply
+        from intake_monitor import is_delivery_notice
+        withdrawn = withdrawals([vals(ledger,r) for r in ledger.get('rows',[])])
         attempted = set()
         for message in reversed(messages):
             key = hashlib.sha256(str(message.get('internetMessageId') or message['id']).encode()).hexdigest()
@@ -2961,6 +2989,14 @@ def run(store, db, *, monitor_intake=False):
                     prior = connection.execute('SELECT * FROM operations_mail WHERE message_key=?',(key,)).fetchone()
                     claimed_for_review = connection.execute('SELECT 1 FROM portal_intake_review WHERE message_key=?', (key,)).fetchone()
                 phase='recording receipt'
+                if is_delivery_notice(message):
+                    if record_intake_state(store,sid,key,stats,State='Delivery report',
+                                           Subject='Mail delivery report',Detail='Retained for office delivery checks.',
+                                           **{'Received At':message.get('receivedDateTime','')}):
+                        move_intake_message(token,message['id'],imported,stats)
+                    continue
+                if withdrawn:
+                    message=dict(message,_withdrawn=withdrawn)
                 private_commercial=False
                 stats.pop('_saved_job_key', None)
                 try:
@@ -3114,9 +3150,11 @@ def run(store, db, *, monitor_intake=False):
                     if not reply_job and stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
                     if not reply_job and item.get('_pending_order'):
                         detail += ' Office tracking only. No acceptance or dispatch. '+item['_pending_reason']
-                    if not reply_job and not item.get('_pending_order') and key not in scope_recovery_keys:
+                    if not reply_job and not item.get('_pending_order') and not item.get('_suppress_dispatch') and key not in scope_recovery_keys:
                         try:
-                            phone = notify_import_assignment(store,jobkey,item.get('_alert_source') or key)
+                            source=item.get('_alert_source') or key
+                            phone = (notify_import_assignment(store,jobkey,source,db) if monitor_intake else
+                                     notify_import_assignment(store,jobkey,source))
                             if phone:
                                 detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
                                 if str(phone.get('state','')).upper() not in ('ACCEPTED','SUPERSEDED','SENT','VERIFIED_SENT'):
@@ -3132,6 +3170,20 @@ def run(store, db, *, monitor_intake=False):
                             report(db,token,stats,'action:'+key,message.get('subject'),item['_office_action'],jobkey)
                     if record_intake_state(store,sid,key,stats,State='Imported',Detail=detail,**{'Job Key':jobkey}):
                         move_intake_message(token, message['id'], imported, stats)
+                except Withdrawn as exc:
+                    if monitor_intake:
+                        from intake_monitor import report
+                        report(db,token,stats,'withdrawn:'+key,message.get('subject'),str(exc))
+                    if record_intake_state(store,sid,key,stats,State='Excluded',Detail=str(exc),
+                            Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime','')}):
+                        move_intake_message(token,message['id'],imported,stats)
+                    stats['ignored']+=1
+                except PassiveReply:
+                    if record_intake_state(store,sid,key,stats,State='Excluded',
+                            Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime','')},
+                            Detail='Informational reply only. Original retained. No matching job changed or dispatched.'):
+                        move_intake_message(token,message['id'],imported,stats)
+                    stats['ignored']+=1
                 except ValueError as exc:
                     if phase=='reconciling billing recap':workflow_record(db,key,'Billing recap','Needs attention',str(exc)[:350])
                     if private_commercial:
@@ -3188,6 +3240,8 @@ def run(store, db, *, monitor_intake=False):
         from billing_recaps import sync_sheet as sync_recap_sheet
         sync_recap_sheet(store,db)
         if monitor_intake:
+            from intake_direct import check_direct
+            check_direct(store,db,token,sid,stats,withdrawn)
             from intake_monitor import reconcile
             reconcile(store,db,token,sid,stats)
         audit(store,sid,'SYSTEM',Subject='Graycliff mailbox connection',State='Connected',Detail='Inbox checked. '+json.dumps({'regularFallback':True,**stats}))

@@ -9,6 +9,7 @@ import json
 import re
 import sqlite3
 import time
+from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote, urlencode
 
@@ -25,6 +26,37 @@ def _setup(db):
             (key TEXT PRIMARY KEY, subject TEXT, reason TEXT, job TEXT, checked REAL DEFAULT 0)""")
         c.execute("""CREATE TABLE IF NOT EXISTS intake_inspections
             (key TEXT PRIMARY KEY, checked REAL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS intake_conditions
+            (name TEXT PRIMARY KEY, generation INTEGER NOT NULL, active INTEGER NOT NULL, warning TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS intake_dispatch_checks
+            (job TEXT PRIMARY KEY, source TEXT NOT NULL, assigned TEXT NOT NULL,
+             email TEXT NOT NULL, technician TEXT NOT NULL, outcome TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS intake_held_sources
+            (job TEXT PRIMARY KEY, source TEXT NOT NULL, released REAL)""")
+
+
+def _conditions(db,group,problems):
+    """Alert once until resolution. A recurrence is a different incident."""
+    prefix=group+'/'
+    with db() as c:
+        active={name for name, in c.execute(
+            'SELECT name FROM intake_conditions WHERE active=1 AND name LIKE ?',(prefix+'%',))}
+        for key,(subject,reason,job) in problems.items():
+            name=prefix+key
+            active.discard(name)
+            old=c.execute('SELECT generation,active FROM intake_conditions WHERE name=?',(name,)).fetchone()
+            if old and old[1]:
+                continue
+            generation=old[0]+1 if old else 1
+            warning=key if generation==1 else key+':repeat:'+str(generation)
+            c.execute('INSERT OR REPLACE INTO intake_conditions VALUES (?,?,1,?)',(name,generation,warning))
+            c.execute('INSERT OR IGNORE INTO intake_warnings(key,subject,reason,job) VALUES (?,?,?,?)',
+                      (warning,str(subject or '')[:250],reason[:450],job))
+        for name in active:
+            # Cancel only unclaimed reminders. Preserve any uncertain transport.
+            c.execute('''DELETE FROM intake_warnings WHERE checked=0 AND key IN
+                         (SELECT warning FROM intake_conditions WHERE name=?)''',(name,))
+            c.execute('UPDATE intake_conditions SET active=0 WHERE name=?',(name,))
 
 
 def _warn(db,key,subject,reason,job=''):
@@ -118,7 +150,69 @@ def _date(value):
         return None
 
 
-def _mail(token,start,end):
+_REPORT=re.compile(r'^(?:\[EXTERNAL\]\s*)*(?:undeliverable|delivery (?:has failed|failure|status notification\s*\((?:failure|delay)\))|'
+                   r'undelivered mail returned to sender|mail delivery (?:failed|subsystem)|returned mail|message not delivered|'
+                   r'delivery delayed|delayed delivery)(?:\s|:|$)',re.I)
+
+
+def is_delivery_notice(message):
+    """Classify system delivery reports, never an ordinary forwarded assignment."""
+    if not isinstance(message,dict) or message.get('isDraft'):
+        return False
+    source=message.get('from')
+    address=source.get('emailAddress') if isinstance(source,dict) else None
+    sender=str(address.get('address') or '').strip() if isinstance(address,dict) else ''
+    return bool(_REPORT.match(str(message.get('subject') or '').strip()) and
+                re.fullmatch(r'(?:postmaster|mailer-daemon|microsoftExchange[0-9a-f]*|mail-delivery-subsystem|'
+                             r'mailerdaemon|mail-daemon|no-?reply)@[^@\s]+',sender,re.I))
+
+
+def _delivery_report(db,token,key,m,stats):
+    """Report delivery trouble without forwarding its body or retrying a send."""
+    alert='delivery:'+key
+    stats['deliveryReports']=stats.get('deliveryReports',0)+1
+    # An NDR about an office alert must not generate another new alert for
+    # every bounce. Group these under one visible delivery incident below.
+    if re.search(r'Graycliff assignment (?:needs office action|queued as Regular)',str(m.get('subject','')),re.I):
+        stats['officeAlertBounces']=stats.get('officeAlertBounces',0)+1
+        return
+    with db() as c:
+        if c.execute('SELECT 1 FROM intake_inspections WHERE key=?',('bounce:'+key,)).fetchone():
+            stats['officeAlertBounces']=stats.get('officeAlertBounces',0)+1
+            return
+        if (c.execute('SELECT 1 FROM intake_warnings WHERE key=?',(alert,)).fetchone()
+                or c.execute('SELECT 1 FROM intake_office_alerts WHERE message_key=?',(alert,)).fetchone()):
+            return
+    job=''
+    # Link only by an exact deterministic receipt id from the report, never a
+    # reused subject or a possibly ambiguous street name. NDR evidence is advisory.
+    try:
+        details=graph.get_message_details(token,m['id'])
+        text=' '.join([str(h.get('value','')) for h in details.get('internetMessageHeaders',[])
+                       if str(h.get('name','')).lower() in ('references','in-reply-to','original-message-id')]
+                      +[str((details.get('body') or {}).get('content') or '')[:50000]])
+        if re.search(r'\bfdgc-intake-[0-9a-f]{64}@firstdigitalsc\.com\b',text):
+            with db() as c:
+                c.execute('INSERT OR REPLACE INTO intake_inspections VALUES (?,?)',('bounce:'+key,time.time()))
+            stats['officeAlertBounces']=stats.get('officeAlertBounces',0)+1
+            return
+        ids=set(re.findall(r'(?<![\w-])fdgc-receipt-[0-9a-f]{64}@firstdigitalsc\.com(?![\w.-])',text))
+        if len(ids)==1:
+            with db() as c:
+                matches=[j for j, in c.execute('SELECT job_key FROM intake_receipts')
+                         if receipts.receipt_id(j)[1:-1] in ids]
+            if len(matches)==1:
+                job=matches[0]
+    except Exception:
+        # Still escalate even if only the report envelope was retrievable.
+        pass
+    _warn(db,alert,'Outlook delivery problem',
+          ('A job acknowledgment' if job else 'An outgoing mailbox message')+
+          ' may have failed or been delayed. Check the delivery report received '+
+          str(m.get('receivedDateTime') or '')[:40]+'. Verify the recipients before taking action. No automatic resend.',job)
+
+
+def _mail(token,start,end,stats):
     iso=lambda t:t.strftime('%Y-%m-%dT%H:%M:%SZ')
     query=urlencode({'$top':50,'$orderby':'receivedDateTime asc',
         '$filter':f'receivedDateTime ge {iso(start)} and receivedDateTime lt {iso(end)}',
@@ -126,12 +220,18 @@ def _mail(token,start,end):
     url=f'{graph.GRAPH_ROOT}/users/{quote(graph.mailbox(),safe="")}/messages?{query}'
     for page in graph.message_pages(token,url):
         for m in page:
-            if not isinstance(m,dict) or not m.get('id'):
-                raise ValueError('Incomplete mailbox metadata.')
+            if not isinstance(m,dict) or not isinstance(m.get('id'),str) or not m['id'].strip():
+                stats['unreadableHeaders']=stats.get('unreadableHeaders',0)+1
+                continue
             if m.get('isDraft'):
                 continue
-            origin=str(((m.get('from') or {}).get('emailAddress') or {}).get('address') or '')
-            if not re.fullmatch(r'[^@\s]+@(?:graycliffent|charter|spectrum)\.com',origin,re.I):
+            source=m.get('from')
+            address=source.get('emailAddress') if isinstance(source,dict) else None
+            origin=str(address.get('address') or '').strip() if isinstance(address,dict) else ''
+            if not origin:
+                stats['unreadableHeaders']=stats.get('unreadableHeaders',0)+1
+                continue
+            if not is_delivery_notice(m) and not re.fullmatch(r'[^@\s]+@(?:graycliffent|charter|spectrum)\.com',origin,re.I):
                 continue
             key=hashlib.sha256(str(m.get('internetMessageId') or m['id']).encode()).hexdigest()
             yield key,m
@@ -143,26 +243,125 @@ def _financial(db):
         return {r[0] for r in c.execute('SELECT message_key FROM financial_processing')} if table else set()
 
 
-def _boards(store,db,stats):
+def _norm(value):
+    return ' '.join(str(value or '').split()).casefold()
+
+
+def record_dispatch(db,jobkey,message_key,values,result):
+    """Persist the portal's actual response without polling a send endpoint."""
+    owner=_norm(values.get('Portal Claimed By'))
+    name=_norm(values.get('Assigned Technician'))
+    assigned=str(values.get('Portal Assigned At') or '')
+    state=str(result.get('state','')).upper() if isinstance(result,dict) else ''
+    if state=='SUPERSEDED':
+        return ''
+    matches=(state=='ACCEPTED' and result.get('jobKey')==jobkey and name
+             and _norm(result.get('technician'))==name and owner
+             and message_key and values.get('Portal Intake Key')==message_key)
+    if db is not None:
+        _setup(db)
+        with db() as c:
+            c.execute('INSERT OR REPLACE INTO intake_dispatch_checks VALUES (?,?,?,?,?,?)',
+                      (jobkey,message_key,assigned,owner,name,'ACCEPTED' if matches else 'CHECK'))
+    if not matches:
+        return 'Phone acceptance did not confirm this job and technician. Verify dispatch directly.'
+    return ''
+
+
+def _assignment_issues(store,db,targets,stats,since,now):
+    # Same contact sheet used by app.active_technicians. The portal can also
+    # have app-only users, for whom a matching push receipt is authoritative.
+    problems={}
+    if not targets:
+        return problems
+    import operations_intake as op
+    directory=defaultdict(set)
+    try:
+        sheet=store.get_sheet(7015354675974020,force=True)
+        for row in sheet['rows']:
+            v=op.vals(sheet,row)
+            email=_norm(v.get('Technician Email'))
+            if email:
+                enabled=_norm(v.get('Active')) in ('true','1','yes','checked')
+                directory[email].add((_norm(v.get('Technician Name')),enabled))
+    except Exception:
+        stats['directoryUnavailable']=1
+    with db() as c:
+        for job,v,title in targets:
+            source=str(v.get('Portal Intake Key') or '')
+            email=_norm(v.get('Portal Claimed By'))
+            name=_norm(v.get('Assigned Technician'))
+            assigned=str(v.get('Portal Assigned At') or '')
+            identity=directory.get(email)
+            detail=''
+            reason='technician:'
+            if identity and identity!={(name,True)}:
+                detail='The assigned name and email do not identify one active technician. Verify this outage assignment.'
+            elif source:
+                saved=c.execute('SELECT source,assigned,email,technician,outcome FROM intake_dispatch_checks WHERE job=?',(job,)).fetchone()
+                assigned_at=_date(assigned)
+                current=saved and tuple(saved[:4])==(source,assigned,email,name)
+                if current and saved[4]!='ACCEPTED':
+                    reason='action:'
+                    detail='Phone acceptance was not confirmed for the assigned technician. Verify dispatch directly.'
+                elif not current and (not assigned_at or since<=assigned_at<=now-timedelta(minutes=5)):
+                    reason='dispatch:'
+                    detail='No matching phone acceptance was recorded for this outage assignment. Confirm the technician was reached.'
+            if detail:
+                problems[reason+(source or job)]=(title,detail,job)
+    return problems
+
+
+def _boards(store,db,stats,since,now):
     import operations_intake as op
     jobs={}
+    holds,unassigned,targets={},{},[]
+    released=[]
+    with db() as c:
+        tracked={job:(source,stamp) for job,source,stamp in c.execute('SELECT job,source,released FROM intake_held_sources')}
     for market,sid in op.AREA.items():
         sheet=store.get_sheet(sid,force=True)
         for row in sheet['rows']:
             v=op.vals(sheet,row)
             job=market.lower()+':'+str(row['id'])
             jobs[job]=(v,sid,row['id'])
-            if op.closed_job(market,v) or v.get('Done') or v.get('Date Completed'):
+            if not receipts._active(market.lower(),v) and _norm(v.get('Status'))!='on hold':
+                continue
+            if op.closed_job(market,v) or _norm(v.get('Done')) in ('true','yes','1') or v.get('Date Completed'):
                 continue
             title=v.get('Task Name') or market+' job'
-            if str(v.get('Status','')).strip().lower()=='on hold':
+            source=str(v.get('Portal Intake Key') or '')
+            held=_norm(v.get('Status'))=='on hold'
+            if held and source and tracked.get(job)!=(source,None):
+                with db() as c:
+                    c.execute('INSERT OR REPLACE INTO intake_held_sources VALUES (?,?,NULL)',(job,source))
+            elif not held and source and job in tracked and tracked[job][0]==source:
+                stamp=tracked[job][1]
+                if stamp is None:
+                    with db() as c:
+                        c.execute('UPDATE intake_held_sources SET released=? WHERE job=?',(now.timestamp(),job))
+                elif now.timestamp()-stamp>=300:
+                    released.append((job,source,title))
+            if held:
                 if not (str(v.get('Portal Hold Reason') or '').strip() or str(v.get('Portal Hold Waiting') or '').strip()):
                     stats['undocumentedHolds']=stats.get('undocumentedHolds',0)+1
-                    _warn(db,'hold:'+job,title,'Hold has no reason or next step. Confirm the blocker and document what is needed before release.',job)
-            elif v.get('Portal Job Type')=='Outage' and not (v.get('Portal Claimed By') and v.get('Assigned Technician')):
-                stats['unassignedOutages']=stats.get('unassignedOutages',0)+1
-                _warn(db,'action:'+str(v.get('Portal Intake Key') or job),title,
-                      'Outage assignment is missing or incomplete. Confirm coverage and contact the technician now.',job)
+                    holds['hold:'+job]=(title,'Hold has no reason or next step. Confirm the blocker and document what is needed before release.',job)
+            elif _norm(v.get('Portal Job Type'))=='outage':
+                if not (_norm(v.get('Portal Claimed By')) and _norm(v.get('Assigned Technician'))):
+                    stats['unassignedOutages']=stats.get('unassignedOutages',0)+1
+                    unassigned['action:'+(source or job)]=(title,'Outage assignment is missing or incomplete. Confirm coverage and contact the technician now.',job)
+                else:
+                    targets.append((job,v,title))
+    problems=_assignment_issues(store,db,targets,stats,since,now)
+    stats['assignmentWarnings']=len(problems)
+    _conditions(db,'assignment',{**unassigned,**problems})
+    _conditions(db,'hold',holds)
+    with db() as c:
+        for job,source,title in released:
+            row=c.execute('SELECT state FROM intake_receipts WHERE job_key=? AND message_key=?',(job,source)).fetchone()
+            if not row or row[0]!='VERIFIED_SENT':
+                _warn(db,'receipt:'+job,title,'This hold was released without a verified acknowledgment. Check the original thread before sending anything.',job)
+                stats['releasedWarnings']=stats.get('releasedWarnings',0)+1
     return jobs
 
 
@@ -182,38 +381,95 @@ def _claims(db,entries,now,stats):
               'The review save has been pending for over ten minutes. Verify the job and retained source before retrying.')
 
 
+def _history(store,jobs,entries,since,stats):
+    """Keep multiplicity, including simultaneous active and archive copies."""
+    import operations_intake as op
+    sources=defaultdict(set)
+    transfers=defaultdict(set)
+    archived={}
+    for job,(v,sid,rid) in jobs.items():
+        key=str(v.get('Portal Intake Key') or '')
+        if key:
+            sources[key].add(job)
+    try:
+        board=store.get_sheet(op.SEARCH_SHEETS['History'],force=True)
+        for row in board['rows']:
+            fields=op.vals(board,row)
+            job='history:'+str(row['id'])
+            archived[job]=fields
+            key=str(fields.get('Portal Intake Key') or '')
+            if key:
+                sources[key].add(job)
+            origin=str(fields.get('Portal Original Job Key') or '')
+            if origin:
+                transfers[origin].add(job)
+    except Exception:
+        stats['historyUnavailable']=1
+    duplicates={}
+    for key,linked in sources.items():
+        if len(linked)<2:
+            continue
+        entry=entries.get(key,{})
+        active=sorted(linked & jobs.keys())
+        # Existing archival duplicates are counted separately. Never flood
+        # the office with alerts for old completed work on deployment.
+        if not active and not any(t and t>=since for t in
+                                  (_date(entry.get('Received At')),_date(entry.get('Last Checked')))):
+            stats['priorArchiveDuplicates']=stats.get('priorArchiveDuplicates',0)+1
+            continue
+        detail='An original intake key appears on multiple jobs. Compare the retained sources before dispatch or billing. '+', '.join(sorted(linked))
+        duplicates['duplicate:'+key]=(entry.get('Subject') or 'Duplicate job source',detail,active[0] if active else '')
+    stats['duplicateSources']=len(duplicates)
+    return sources,transfers,archived,duplicates
+
+
 def _inspect(store,db,token,jobs,entry,key,job,stats,history):
     import operations_intake as op
     subject=entry.get('Subject')
-    if job.startswith('history:'):
+    sources,transfers,archived,duplicates=history
+    if 'duplicate:'+key in duplicates:
+        return
+    linked=sources.get(key,set())
+    moved=transfers.get(job,set())
+    if linked and job not in linked and not (job not in jobs and
+            (linked==moved or not moved and len(linked)==1 and linked.issubset(archived))):
+        _warn(db,'wrong-job:'+key,subject,'The intake log and the original email key point to different jobs. Compare the originals before dispatch.',job)
+        stats['linkWarnings']=stats.get('linkWarnings',0)+1
         return
     if job not in jobs:
-        if job:
-            if not history:
-                sid=op.SEARCH_SHEETS['History']
-                board=store.get_sheet(sid,force=True)
-                history['keys']={str(op.vals(board,row).get('Portal Intake Key') or '') for row in board['rows']}
-            if key in history['keys']:
-                return
+        if job in archived or len(moved)==1 or linked and len(linked)==1 and linked.issubset(archived):
+            return
+        if stats.get('historyUnavailable'):
+            stats['sourceCheckErrors']=stats.get('sourceCheckErrors',0)+1
+            return
         _warn(db,'row:'+(job or key),subject,'Imported email has no matching active row. Confirm whether it moved to history or was removed. Check the original before recreating work.')
         return
     v,sid,rid=jobs[job]
     if ' Office action: ' in str(entry.get('Detail','')):
         _warn(db,'action:'+key,subject,entry['Detail'].split(' Office action: ',1)[1],job)
-    cache='source:'+key+':'+job
+    held=_norm(v.get('Status'))=='on hold'
+    cache='source:'+key+':'+job+(':held' if held else ':open')
     with db() as c:
         if c.execute('SELECT 1 FROM intake_inspections WHERE key=? AND checked>?',(cache,time.time()-3600)).fetchone():
             return
-    if not any(a.get('name') in op.review_source_names(key) for a in store.list_row_attachments(sid,rid)):
+    originals=[a for a in store.list_row_attachments(sid,rid) if a.get('name') in op.review_source_names(key)]
+    if not originals:
         _warn(db,cache,subject,'Original email is missing from the imported job. Verify and restore the original before retrying.',job)
         return
-    if (str(v.get('Portal Intake Key') or '')==key and str(v.get('Status','')).strip().lower()!='on hold'
-            and 'Office tracking only.' not in str(entry.get('Detail',''))):
+    if len(originals)!=1 or str(originals[0].get('size'))=='0':
+        _warn(db,cache,subject,'Retained email is empty or ambiguous. Confirm the exact original for this job.',job)
+        return
+    if str(v.get('Portal Intake Key') or '')==key and not held:
         receipts.initialize(db)
         with db() as c:
             receipt=c.execute('SELECT state FROM intake_receipts WHERE job_key=? AND message_key=?',(job,key)).fetchone()
-        if not receipt and not receipts.receipt_in_sent(token,job):
-            _warn(db,'receipt:'+job,subject,'No acknowledgment reservation or sent receipt was found. Verify before sending anything.',job)
+            tracked=c.execute('SELECT 1 FROM intake_held_sources WHERE job=? AND source=?',(job,key)).fetchone()
+        if not receipt and not tracked:
+            found=receipts.receipt_in_sent(token,job)
+            reason=('A sent acknowledgment exists but no matching reservation or approved recipient list was found. Verify routing before taking action.' if found
+                    else 'No acknowledgment reservation or sent receipt was found. Verify before sending anything.')
+            _warn(db,'receipt:'+job,subject,reason,job)
+            stats['missingReceiptRecords']=stats.get('missingReceiptRecords',0)+1
     with db() as c:
         c.execute('INSERT OR REPLACE INTO intake_inspections VALUES (?,?)',(cache,time.time()))
 
@@ -224,9 +480,11 @@ def _sweep(store,db,token,entries,since,now,stats):
     by_key={str(v.get('Message Key')):v for v in entries}
     private=_financial(db)
     seen=set()
-    history={}
     _claims(db,by_key,now,stats)
-    for key,m in _mail(token,start,end):
+    for key,m in _mail(token,start,end,stats):
+        if is_delivery_notice(m):
+            _delivery_report(db,token,key,m,stats)
+            continue
         if key in seen or key in private:
             continue
         seen.add(key)
@@ -235,7 +493,17 @@ def _sweep(store,db,token,entries,since,now,stats):
                   'Email received '+str(m.get('receivedDateTime',''))+' has no intake record. Check all mailbox folders and verify whether a job is needed.')
             stats['missingIntake']=stats.get('missingIntake',0)+1
     stats['inboundChecked']=len(seen)
-    jobs=_boards(store,db,stats)
+    _service(db,'office-delivery','An office alert was returned or delayed. Verify office notification delivery and check the portal for pending work.'
+             if stats.get('officeAlertBounces') else '')
+    _service(db,'mail-metadata','One or more mailbox headers could not be read. Check the original messages.' if stats.get('unreadableHeaders') else '')
+    jobs=_boards(store,db,stats,since,now)
+    history=_history(store,jobs,by_key,since,stats)
+    if not stats.get('historyUnavailable'):
+        _conditions(db,'duplicate',history[-1])
+    counts=defaultdict(int)
+    for entry in entries:
+        counts[str(entry.get('Message Key'))]+=1
+    duplicate_ledger={}
     for key,v in by_key.items():
         if key in private or not re.fullmatch('[0-9a-f]{64}',key):
             continue
@@ -248,6 +516,8 @@ def _sweep(store,db,token,entries,since,now,stats):
             continue
         if not recent and (stamp and stamp>end or checked and checked>end):
             continue
+        if counts[key]>1:
+            duplicate_ledger['ledger:'+key]=(v.get('Subject'),'Multiple intake log entries have the same source. Confirm each outcome and resolve the duplicate before retrying.','')
         detail=str(v.get('Detail',''))
         job=str(v.get('Job Key') or '')
         if re.match(r'^\s*(?:\[EXTERNAL\]\s*)*(?:Automatic reply:|Out of office:)',str(v.get('Subject') or ''),re.I):
@@ -270,6 +540,8 @@ def _sweep(store,db,token,entries,since,now,stats):
                 _inspect(store,db,token,jobs,v,key,job,stats,history)
             except Exception:
                 stats['sourceCheckErrors']=stats.get('sourceCheckErrors',0)+1
+    stats['duplicateLedger']=len(duplicate_ledger)
+    _conditions(db,'ledger',duplicate_ledger)
 
 
 def _prepare(db,stats,now):
@@ -279,7 +551,7 @@ def _prepare(db,stats,now):
         try:
             _setup(db)
             with db() as c:
-                c.execute("DELETE FROM intake_inspections WHERE key LIKE 'source:%' AND checked<?",
+                c.execute("DELETE FROM intake_inspections WHERE (key LIKE 'source:%' OR key LIKE 'bounce:%') AND checked<?",
                           (now.timestamp()-172800,))
             return
         except sqlite3.OperationalError as exc:
@@ -335,8 +607,7 @@ def reconcile(store,db,token,sid,stats,*,at=None):
                 step='rotation'
                 gaps=coverage.coverage_alerts(store,at=now,lookahead_hours=72)
                 stats['rotationWarnings']=len(gaps)
-                for key,reason in gaps:
-                    _warn(db,key,'On-call coverage needs attention',reason)
+                _conditions(db,'rotation',{key:('On-call coverage needs attention',reason,'') for key,reason in gaps})
                 step='acknowledgments'
                 issues=receipts.reconcile_recent(db,token)
                 stats['receiptWarnings']=len(issues)
@@ -348,10 +619,13 @@ def reconcile(store,db,token,sid,stats,*,at=None):
                 stats['watchChecked']=now.isoformat()
             else:
                 for name in ('watchChecked','rotationWarnings','receiptWarnings','inboundChecked',
-                             'unassignedOutages','undocumentedHolds','missingIntake','unresolvedIntake','sourceCheckErrors','staleClaims'):
+                             'unassignedOutages','undocumentedHolds','missingIntake','unresolvedIntake','sourceCheckErrors','staleClaims',
+                             'assignmentWarnings','missingReceiptRecords','releasedWarnings','duplicateLedger','duplicateSources',
+                             'deliveryReports','officeAlertBounces','unreadableHeaders','linkWarnings','priorArchiveDuplicates','directoryUnavailable','historyUnavailable'):
                     if name in prior:
                         stats[name]=prior[name]
-            _service(db,'verification','One or more retained sources could not be checked. Verify the affected jobs.' if stats.get('sourceCheckErrors') else '')
+            _service(db,'verification','One or more retained sources, archive links or technician identities could not be checked. Verify the affected jobs.'
+                     if any(stats.get(k) for k in ('sourceCheckErrors','directoryUnavailable','historyUnavailable')) else '')
         except Exception as exc:
             _failure(stats,step,exc)
             _service(db,'verification','The independent mailbox, coverage or receipt check could not finish. Check the portal and mailbox.')
