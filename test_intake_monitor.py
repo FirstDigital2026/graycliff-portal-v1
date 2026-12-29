@@ -207,6 +207,22 @@ class Monitor(unittest.TestCase):
         self.assertEqual(len(self.messages),1)
         self.assertIn('UNCERTAIN',self.messages[0].get_content())
 
+    def test_funding_hold_without_readable_project_block_flags_only_the_office(self):
+        from test_tracking import HoldLifecycle
+        fixture=HoldLifecycle()
+        fixture.setUp()
+        with patch.object(watch.receipts,'reserve') as reserve:
+            fixture.save()
+            row=op.vals(fixture.sheet,fixture.sheet['rows'][0])
+            self.assertEqual(row['Status'],'On hold')
+            self.assertFalse(row.get('Portal Project ID') or row.get('Assigned Technician'))
+            self.assertIn('map',row['Portal Hold Waiting'])
+            self.assertIn('provisional',fixture.item['_office_action'])
+            fixture.save()
+            self.assertFalse(fixture.item.get('_office_action'))
+            self.assertEqual(len(fixture.sheet['rows']),1)
+            reserve.assert_not_called()
+
     def test_busy_writer_retries_locally_without_repeating_alert_or_mailbox_read(self):
         busy=sqlite3.OperationalError('write contention')
         busy.sqlite_errorcode=sqlite3.SQLITE_BUSY
