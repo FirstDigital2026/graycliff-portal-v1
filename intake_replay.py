@@ -3,10 +3,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
-import subprocess
-import sys
 import time
 import urllib.parse
 
@@ -189,19 +186,7 @@ def run(selection):
     print('Replay '+run_id+' remaining '+str(len(wanted)),flush=True)
 
 
-def launch():
-    """A short-lived optional process, separate from the production scheduler."""
-    raw = os.getenv(SETTING,'')
-    if not raw:
-        return
-    try:
-        config(raw,datetime.now(timezone.utc))
-        subprocess.Popen([sys.executable,'-B',str(Path(__file__).resolve())],
-                         stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)
-    except Exception:
-        print('Replay disabled: invalid selection or unavailable process.',flush=True)
-
-
+# Run only as a standalone, explicitly selected diagnostic. Never from the scheduler.
 if __name__=='__main__':
     try:
         import resource

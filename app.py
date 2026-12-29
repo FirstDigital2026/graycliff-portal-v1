@@ -1272,10 +1272,6 @@ def start_scheduler() -> None:
 init_db()
 start_scheduler()
 
-if os.getenv('GRAYCLIFF_INTAKE_REPLAY', '').strip():
-    from intake_replay import launch
-    launch()
-
 
 @app.route("/healthz")
 def healthz():
