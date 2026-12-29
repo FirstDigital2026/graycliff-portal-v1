@@ -649,7 +649,7 @@ def body_dispatch(message, attachments=(), documents=()):
             return None
         match = matches[0]
         # Do not take the first site when two sites appear in the same instruction.
-        if len({normalized_address(m.group()) for m in re.finditer(formats.STREET, normalized_request, re.I)}) != 1:
+        if len({normalized_address(m.group()) for m in re.finditer(formats.STREET+r'\b', normalized_request, re.I)}) != 1:
             return None
         address, city = match['address'].strip(), match['city'].strip().title()
         node = match['node'] or ''
@@ -662,6 +662,10 @@ def body_dispatch(message, attachments=(), documents=()):
     # A terminal repair is not necessarily an outage. Preserve the normal
     # on-call path only when the current instruction expressly describes one.
     kind = 'Outage' if node_outage or downed_cable else category_for_subject(normalized_request)
+    if kind == 'Standard' and forward and not (node_outage or downed_cable):
+        from intake_ote import confirmed_terminal_fault
+        if confirmed_terminal_fault(message, segments, address, city, attachments, documents):
+            kind = 'Outage'
     item = {'pid':printed.get('pid',''), 'wo':printed.get('wo',''), 'address':address, 'city':city, 'market':market,
             'ntp_due':'', 'type':'Outage' if kind == 'Outage' else 'Standard',
             'subject':subject, 'body':source, 'incident_id':'', '_body_dispatch':True}
@@ -1590,7 +1594,8 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
         cities = graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | set(formats.EXTRA_CITIES)
         confirmed_site = evidence.charter_project_site(subject, documents, cities)
         if confirmed_site and not parsed.address:
-            parsed.address = re.sub(r'^\s*'+re.escape(parsed.prism)+r'\s+', '', subject).strip()
+            parsed.address = (evidence.charter_project_title(subject, documents, confirmed_site)
+                              or re.sub(r'^\s*'+re.escape(parsed.prism)+r'\s+', '', subject).strip())
         elif not confirmed_site and not parsed.address and not printed and not parsed.city and allow_verified_regular:
             route = assignments.route_audit(message, attachments, documents, cities)
             if route:
@@ -1907,6 +1912,10 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
         item = assignments.direct_dispatch(message, attachments, documents, confirmed_scope) or item
     if linked:
         item.update(retained_printed_identifiers(linked[3], item))
+        if allow_body_dispatch and allow_verified_regular and not fillin:
+            import intake_escalation
+            if intake_escalation.instruction(message, attachments) and intake_escalation.eligible(message, linked):
+                item['_outage_reply'] = (linked[1],linked[2]['id'],linked[3]['Portal Intake Key'])
     elif allow_verified_regular and not (item.get('_cutover_source') or item.get('_verified_work_order')) and (not (item.get('address') and item.get('market'))
                                     or not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch'))):
         regular = verified_regular_assignment(message, attachments, documents)
@@ -2026,11 +2035,36 @@ def create_job_once(store, sid, values, key, db):
         return matches[0][0]
 
 
+def assign_on_call(store, market, values):
+    """Use the same rotation for a new outage and an unclaimed escalation."""
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo('America/New_York')).strftime('%Y-%m-%dT%H:%M')
+    roster = [s for s in store.list_sheets() if s['name']=='Graycliff On Call Rotation']
+    if len(roster)!=1:
+        return
+    schedule = store.get_sheet(roster[0]['id'],force=True)
+    active = [v for row in schedule.get('rows',[]) if (v:=vals(schedule,row)).get('Area')==market
+              and str(v.get('Start Date',''))<=today<str(v.get('End Date',''))
+              and v.get('Email') and v.get('Not On Call')!='Yes']
+    if len(active)==1:
+        values.update({'Portal Claimed By':active[0]['Email'],'Assigned Technician':active[0].get('Technician',''),
+                       'Portal Assigned At':now(),'Status':'Assigned'})
+
+
 def save_job_row(store, message, item, key, state, db, retry_db=None):
     state.pop("acknowledgment",None)
     linked = thread_match(store,message)
     found = locate(store,item,linked)
     pending = bool(item.get('_pending_order'))
+    escalation = item.get('_outage_reply')
+    item.pop('_alert_source',None)
+    if escalation:
+        import intake_escalation
+        if (not linked or escalation != (linked[1], linked[2]['id'], linked[3].get('Portal Intake Key'))
+                or not intake_escalation.instruction(message,[]) or pending or '_review_target' in item):
+            raise ValueError('The original job changed during outage confirmation.')
+        if not intake_escalation.eligible(message,linked):
+            escalation = None
     if pending:
         if (item.get('type')!='Standard' or item.get('market') not in AREA or not item.get('address')
                 or item.get('ntp_due') or item.get('planned_date') or item.get('crq_id') or item.get('incident_id')
@@ -2065,7 +2099,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                 street_pattern += r'(?:[ \t]+(?:[A-Z](?=[ \t]*(?:,|$))|(?:UNIT|APT|STE|SUITE|BLDG|LOT|#)[ \t]*[\w-]{1,10}))?'
             canonical = lambda value: normalized_address(re.sub(r'\bloop\b','lp',value,flags=re.I)) if item.get('_port_dispatch') else normalized_address(value)
             sites = {canonical(m.group()) for m in re.finditer(
-                street_pattern, str(old.get('Task Name') or ''), re.I)}
+                street_pattern+r'\b', str(old.get('Task Name') or ''), re.I)}
             if (canonical(item['address']) not in sites
                     or str(old.get('City') or '').strip().casefold() != item['city'].casefold()):
                 raise ValueError('Body dispatch site conflicts with the job on this email chain. Office review required.')
@@ -2148,7 +2182,15 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
               'Portal Work Order':item['wo'] or old.get('Portal Work Order','')}
     # Existing CRQ classification and scheduled windows always take precedence.
     jobtype = str(old.get('Portal Job Type','')) or ('CRQ' if re.search('CRQ',str(old.get('Task Name',''))+' '+str(old.get('Notes',''))+' '+str(old.get('Status','')),re.I) else ('Standard' if row else item['type']))
-    if not row or not old.get('Portal Job Type'):
+    if escalation:
+        jobtype = 'Outage'
+        values['Portal Incident ID'] = 'EV-'+hashlib.sha256(key.encode()).hexdigest()[:12].upper()
+        if (not any(old.get(k) for k in ('Portal Claimed By','Assigned Technician','Portal Assigned At'))
+                and str(old.get('Status') or '').strip().lower() not in ('assigned','in progress')):
+            assign_on_call(store,market,values)
+            if values.get('Portal Claimed By'):
+                item['_alert_source'] = escalation[2]
+    if escalation or not row or not old.get('Portal Job Type'):
         values['Portal Job Type'] = jobtype
     if jobtype=='Outage' and item.get('incident_id'):
         values['Portal Incident ID']=item['incident_id']
@@ -2209,14 +2251,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                                    'Awaiting written release from Graycliff before scheduling or dispatch.',
                                'Notes':'On hold. '+item['_pending_reason']+'\n'+values['Notes']})
             if jobtype=='Outage' and not item.get('_defer_on_call'):
-                from zoneinfo import ZoneInfo
-                today = datetime.now(ZoneInfo('America/New_York')).strftime('%Y-%m-%dT%H:%M')
-                roster = [s for s in store.list_sheets() if s['name']=='Graycliff On Call Rotation']
-                if len(roster)==1:
-                    schedule=store.get_sheet(roster[0]['id'],force=True)
-                    active=[vals(schedule,r) for r in schedule.get('rows',[]) if vals(schedule,r).get('Area')==market and str(vals(schedule,r).get('Start Date',''))<=today<str(vals(schedule,r).get('End Date','')) and vals(schedule,r).get('Email') and vals(schedule,r).get('Not On Call')!='Yes']
-                    if len(active)==1:
-                        values.update({'Portal Claimed By':active[0].get('Email',''),'Assigned Technician':active[0].get('Technician',''),'Portal Assigned At':now(),'Status':'Assigned'})
+                assign_on_call(store,market,values)
             row = create_job_once(store, sid, values, key, db if (
                 db is not None and retry_db is None and '_review_target' not in item and not message.get('_separate_packet')) else None)
             state['_saved_job_key'] = market.lower()+':'+str(row['id'])
@@ -3009,6 +3044,8 @@ def run(store, db):
                     reply_job = ''
                     try:
                         item = message_item(store, message, attachments, **parse_options)
+                        if item.get('_outage_reply') and not recent_source(message.get('receivedDateTime'),checked_at):
+                            item.pop('_outage_reply')
                     except ValueError as exc:
                         if str(exc) not in (SPECTRUM_SCOPE_HOLD, BODY_DISPATCH_FORMAT_HOLD):
                             raise
@@ -3062,7 +3099,7 @@ def run(store, db):
                         detail += ' Office tracking only. No acceptance or dispatch. '+item['_pending_reason']
                     if not reply_job and not item.get('_pending_order') and key not in scope_recovery_keys:
                         try:
-                            phone = notify_import_assignment(store,jobkey,key)
+                            phone = notify_import_assignment(store,jobkey,item.get('_alert_source') or key)
                             if phone:detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
                         except Exception:
                             detail+=' Phone alert could not be confirmed.'
