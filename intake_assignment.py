@@ -23,21 +23,26 @@ def current(message):
     if len(text) > 300000:
         return '', ''
     text = re.sub(r'<([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})>', r' \1 ', text, flags=re.I)
-    text = re.sub(r'</(?:div|li|tr)>|<(?:hr|blockquote)\b[^>]*>', '\n', text, flags=re.I)
+    # Quoted HTML is history, even if it doesn't have Outlook's From header.
+    text = re.split(r'(?i)<blockquote\b|<div\b[^>]*\bclass=["\x27]gmail_quote\b', text, maxsplit=1)[0]
+    text = re.sub(r'</(?:div|li|tr)>|<hr\b[^>]*>', '\n', text, flags=re.I)
     text = graph._plain_text(text).replace('\xa0', ' ').replace('\r','').replace('**','')
     blocks = re.split(r'(?im)^[ \t]*From[ \t]*:[ \t]*', text, maxsplit=2)
     def trim(value):
-        return re.split(r'(?im)^[ \t]*(?:regards\b|respectfully\b|thanks\b|thank you\b|important:|'
-                        r'get outlook for|on .+ wrote:|>|-{3,}|_{5,}|(?:office|mobile|phone)\s*:)', value, maxsplit=1)[0].strip()
+        return re.split(r'(?im)^[ \t]*(?:(?:(?:best|kind|warm)\s+)?regards\b|respectfully\b|thanks\b|thank you\b|important:|'
+                        r'get outlook for|sent from my\b|begin forwarded message:|on .+ wrote:|>|-{2,}|_{5,}|'
+                        r'(?:office|mobile|phone|fax|signature)(?: address)?\s*:)', value, maxsplit=1)[0].strip()
     direct = trim(blocks[0])
-    if not re.match(r'^(?:\[EXTERNAL\]\s*)*(?:FW|FWD):', message['subject'].strip(), re.I) or len(blocks)<2:
+    if not re.match(r'^(?:\[EXTERNAL\]\s*)*(?:FW|FWD):', str(message.get('subject') or '').strip(), re.I) or len(blocks)<2:
         return direct, ''
     header, _, content = blocks[1].partition('\n')
     if not re.search(r'@(?:spectrum|charter)\.com(?![.\w-])', header, re.I):
         return direct, ''
     title = re.search(r'(?im)^[ \t]*Subject:\s*([^\n]+)\n', content)
-    if not title or not re.search(r'@graycliffent\.com(?![.\w-])',content[:title.start()],re.I):
+    if not title or not re.search(r'(?im)^[ \t]*(?:To|Cc)[ \t]*:[^\n]*@graycliffent\.com(?![.\w-])',content[:title.start()]):
         return direct,''
+    if not assignment_allowed(title[1], ''):
+        return direct, ''
     return direct, trim(content[title.end():].lstrip())
 
 
@@ -48,14 +53,96 @@ def market(city):
     return formats.EXTRA_CITIES.get(city.casefold()) or graph._market_for(city, '')
 
 
+def validate_new_light_forward(message, item):
+    """Keep legacy outage parsing from using a signature or superseded request."""
+    import operations_intake as op
+    subject = str(message.get('subject') or '').strip()
+    if ('_review_target' in item or item.get('type') != 'Outage'
+            or not re.match(r'^(?:\[EXTERNAL\]\s*)*(?:FW|FWD):',subject,re.I)
+            or not op.light_forward_subject(subject)):
+        return
+    if not trusted(message):
+        # Direct Spectrum and authorized internal routes have their own checks.
+        origin = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').strip().lower()
+        sender = str(((message.get('sender') or {}).get('emailAddress') or {}).get('address') or '').strip().lower()
+        if sender in ('',origin) and re.fullmatch(r'[^@\s]+@(?:spectrum|charter|firstdigitalsc)\.com', origin):
+            return
+        raise ValueError('Unexpected sender on a forwarded light dispatch.')
+    # Specialist dispatch, map and issued work-order parsers have already
+    # corroborated their site. Some require a second, matching field report.
+    if (item.get('_body_dispatch') or item.get('_verified_work_order') or item.get('verified_work_package')
+            or (item.get('printed_identifiers') or {}).get('address')):
+        return
+    direct, forwarded = current(message)
+    request = '\n'.join((subject,direct,forwarded))
+    if not assignment_allowed(subject,direct+'\n'+forwarded):
+        raise ValueError('Forwarded light dispatch is no longer active.')
+    pids = set(re.findall(r'\b(?:PID|PRISM)(?:\s+(?:ID|Number|No\.?|for billing))?[\s:#=-]*(\d{6,12})\b',
+                          request,re.I))
+    if len(pids)>1:
+        raise ValueError('Forwarded light dispatch contains conflicting project IDs.')
+    site = op.normalized_address(item.get('address') or '')
+    if not site or not any(op.normalized_address(part[m.start():m.start()+180]).startswith(site)
+                           for part in (subject,direct,forwarded) for m in re.finditer(r'\b\d{1,6}\s',part)):
+        raise ValueError('The current light dispatch does not confirm the service address.')
+
+
 def assignment_allowed(subject, text):
     import operations_intake as op
-    sample = subject+'\n'+text
+    sample = re.sub(r'\s+', ' ', subject+'\n'+text).replace('\u2019', "'")
+    sample = formats.without_future_conditions(sample)
     return not (op.BODY_DISPATCH_STOP.search(sample)
-                or formats.resolved_incident(text, ignore_future_conditions=True)
+                or formats.resolved_incident(sample, ignore_future_conditions=True)
                 or re.search(r"\b(?:fyi|for (?:your )?(?:information|reference)|cancel\w*|declined|"
-                             r"closeout|already done|do not (?:run|start|work)|no action|automatic reply|"
-                             r"invoice|billing recap|estimate request|quote request|hold this|on hold)\b", sample,re.I))
+                             r"closeout|already (?:done|fixed|handled|taken care of)|no need|"
+                             r"(?:do not|don't|never) (?:run|start|work|proceed|go|perform|schedule|send|roll|dispatch)|"
+                             r"no (?:action|work|dispatch|repair|splicer) (?:needed|required|necessary)|no action|"
+                             r"(?:customer|service|site|node) (?:is |was )?(?:back up|back online)|"
+                             r"(?:has|was|is) (?:this|that|it) (?:been )?(?:handled|fixed|taken care of|done)|"
+                             r"(?:work|job|repair|dispatch) (?:is |was )?(?:complete|done|closed)|"
+                             r"automatic reply|invoice|(?<!for )billing|estimate|quote|hold this|on hold)\b", sample,re.I))
+
+
+# Only match a whole known city. For example, never swallow a suite number
+# or a dispatch instruction into the city just because it ends in Florence.
+_TOWNS = graph.FLORENCE_CITIES | graph.COLUMBIA_CITIES | set(formats.EXTRA_CITIES) | {'north'}
+_CITY = '(?:'+'|'.join(map(re.escape,sorted(_TOWNS,key=lambda x:(-len(x),x))))+')'
+_ROUTE = r'\d{1,6}[ \t]+(?:(?:SC|US)[ \t-]+(?:(?:HWY|HIGHWAY)[ \t]+)?|(?:HWY|HIGHWAY)[ \t]+)\d{1,4}[A-Z]?(?:[ \t]+[NSEW])?'
+_STREET = '(?:'+_ROUTE+'|'+formats.STREET.replace('TRACE|TRCE','TRACE|TRCE|LOOP|LP|RUN|PL|PLACE|TRL|TRAIL|TER|TERRACE')+')'
+_UNIT = r'(?:(?:APT|APARTMENT|UNIT|SUITE|STE|LOT|BLDG)\.?\s*#?\s*|#\s*)[A-Z0-9-]{1,12}\b'
+_SEP = r'[ \t,]*(?:\n[ \t]*){1,2}|[ ,\t]+'
+_SITE = re.compile(
+    r'\b(?P<street>'+_STREET+r')\b\.?'
+    r'(?:(?:'+_SEP+r')(?P<unit>'+_UNIT+r'|[A-Z]\b))?'
+    r'(?:'+_SEP+r')(?:(?:City(?:\s*/\s*State(?:\s*/\s*Zip)?)?|Town)\s*[:=-]\s*)?'
+    r'(?P<city>'+_CITY+r')(?:'+_SEP+r')(?:State\s*[:=-]\s*)?(?:SC|South Carolina)\b', re.I)
+FORM_IDS = re.compile(
+    r'(?im)^[ \t]*PRISM[ \t]+ID[ \t]*:[ \t]*(\d{7,12})\b\s+Work[ \t]+Order'
+    r'[ \t]*(?:#|No\.?|Number)?[ \t]*:[ \t]*(\d{6,12})\b')
+
+
+def _form_sites(text):
+    """Read a fixed-width address column. Never combine it with a contact column."""
+    lines = text.expandtabs().splitlines()
+    for i,line in enumerate(lines):
+        header = re.search(r'\bJob[ \t]+Address[ \t]+(?=Site[ \t]+Contact\b)',line,re.I)
+        if not header:
+            continue
+        rows = [row[header.start():header.end()].strip() for row in lines[i+1:i+8]]
+        cells = [re.sub(' +',' ',row) for row in rows if row]
+        # Separate rows preserve uncommon road names and route numbers.
+        if len(cells) >= 2 and re.match(r'^\d{1,6}\s', cells[0]):
+            unit = cells[1] if re.fullmatch(_UNIT, cells[1], re.I) else ''
+            remainder = cells[2:] if unit else cells[1:]
+            city = re.match('('+_CITY+r')[ ,]+SC[ ,]+\d{5}(?:-\d{4})?\b',' '.join(remainder[:2]),re.I)
+            if city:
+                yield (cells[0].rstrip(',').title() + (' '+unit if unit else ''), city[1].title())
+                continue
+        # A single line requires an explicit street suffix to locate the boundary.
+        location = ' '.join(cells)
+        hit = _SITE.match(location)
+        if hit and re.match(r'[ ,]+\d{5}(?:-\d{4})?\b',location[hit.end():]):
+            yield (hit['street'].title() + (' '+hit['unit'] if hit['unit'] else ''), hit['city'].title())
 
 
 def work_order(message, attachments, documents, supplied, supplied_site, kind):
@@ -67,37 +154,20 @@ def work_order(message, attachments, documents, supplied, supplied_site, kind):
     instructions, _ = current(message)
     if not assignment_allowed(subject, instructions):
         return None
-    ids = {m.groups() for _,text in documents for m in op.SPECTRUM_FORM_IDS.finditer(text)}
-    if len(ids) != 1:
+    ids = {m.groups() for _,text in documents for m in FORM_IDS.finditer(text)}
+    if len(ids)>1:
+        raise ValueError('Multiple work orders are attached. Separate the job packets.')
+    if not ids:
         return None
     pid, wo = next(iter(ids))
-    forms = [(name,text) for name,text in documents if op.SPECTRUM_FORM_IDS.search(text)]
+    forms = [(name,text) for name,text in documents if FORM_IDS.search(text)]
     found = set()
     for _, text in forms:
         if not all(re.search(pattern,text,re.I|re.M) for pattern in (
-                r'^[ \t]*WORK ORDER[ \t]*$',r'\bVendor Name:\s*Graycliff Enterprise\b',
-                r'\bIssued By:',r'\bWork Order Details\s*:',r'\bEst\.?\s*Completion\s*:')):
+                r'^[ \t]*WORK[ \t]+ORDER[ \t]*\r?$',r'\bVendor\s+Name\s*:\s*Graycliff\s+Enterprises?\b',
+                r'\bIssued\s+By\s*:',r'\bWork\s+Order\s+Details\s*:',r'\bEst\.?\s*Completion\s*:')):
             continue
-        lines = text.splitlines()
-        for i,line in enumerate(lines):
-            header = re.search(r'Job Address[ \t]+(?=Site Contact)',line,re.I)
-            if not header:
-                continue
-            rows = [row[header.start():header.end()].strip() for row in lines[i+1:i+8]]
-            location = ' '.join(row for row in rows if row)
-            hit = re.match(r"(\d{1,6}\s+[^,\n]{2,75}?)[ ,]+([A-Za-z .'-]{2,36}),\s*SC\s+(\d{5})\b",location,re.I)
-            # The city is a separate line on the standard NTP. Prefer that
-            # boundary over inferring where a multi-word street stops.
-            cells = [r for r in rows if r]
-            if len(cells) >= 2 and re.match(r'^\d{1,6}\s', cells[0]):
-                city = re.fullmatch(r"([A-Za-z .'-]{2,36}),\s*SC\s+\d{5}(?:-\d{4})?",cells[1],re.I)
-                if city:
-                    found.add((cells[0].strip().title(), city[1].strip().title()))
-                    continue
-            if hit:
-                full = re.match('('+formats.STREET+r")[ ,]+([A-Za-z .'-]{2,36}),\s*SC\s+\d{5}\b",location,re.I)
-                if full:
-                    found.add((full[1].strip().title(), full[2].strip().title()))
+        found.update(_form_sites(text))
     if len(found)>1:
         raise ValueError('The work order lists more than one site.')
     if not found:
@@ -145,23 +215,32 @@ def direct_dispatch(message, attachments, documents, confirmed_scope):
         r"(?:fiber )?(?:splicers?|techs?|crews?|someone|somebody)|"
         r"(?:splice|repair|replace|restore|fix|schedule|assign|install|activate|audit|push light)\b)"
         r"|(?:^|\n)\s*(?:send|dispatch|roll)\s+(?:out\s+)?(?:a |the |your )?(?:fiber )?(?:splicer|crew|tech)\b",re.I)
-    request = forwarded if action.search(forwarded) else direct
-    if not action.search(request) or re.search(r"\b(?:if approved|if needed|no need|previously|would have|asked us to|do not|don['’]t)\b",request,re.I):
+    request = text if forwarded and action.search(forwarded) else direct
+    if not action.search(request) or re.search(r"\b(?:if approved|if needed|no need|previously|would have|asked us to|do not|don['\u2019]t)\b",request,re.I):
         return None
     text = subject+'\n'+request
-    pids = set(re.findall(r'\b(?:PID|PRISM)(?:\s+ID|\s+for billing)?\s*[:#-]?\s*(\d{7,12})\b',text,re.I))
+    pids = set(re.findall(r'\b(?:PID|PRISM)(?:\s+(?:ID|Number|No\.?|for billing))?[\s:#=-]*(\d{7,12})\b',text,re.I))
     lead = re.match(r'(\d{7,12})\s+',op.subject_key(subject))
     if lead:
         pids.add(lead[1])
     if len(pids)>1:
         raise ValueError('The current dispatch contains multiple PIDs.')
     pid = next(iter(pids),'')
+    if confirmed_scope and not pid and not forwarded:
+        # A quoted Spectrum signature alone cannot qualify unrelated new work.
+        current_only = dict(message,body={'content':direct,'contentType':'text'})
+        confirmed_scope = op.spectrum_scope(current_only,attachments,documents=documents)
     if not (confirmed_scope or forwarded or (pid and re.search(r'\b(?:MST|OTE|splic\w*|FTTP|fiber|push light|CRQ)\b',text,re.I))):
         return None
-    site = re.compile(r'\b('+formats.STREET.replace('TRACE|TRCE','TRACE|TRCE|LOOP|LP|RUN|PL|PLACE|TRL|TRAIL|TER|TERRACE')+
-                      r"(?:[ \t]+(?:[A-Z](?=\s*,)|(?:APT|UNIT|STE|LOT|#)\s*[\w-]+))?)\.?[ ,\t]+([A-Za-z .'-]{2,35}?)[ ,\t]+SC\b",re.I)
-    sites = {(op.normalized_address(m[1]),m[2].strip().lower()):(m[1].strip(),m[2].strip().title())
-             for m in site.finditer(text) if not re.search(r'\b(?:office|signature|fax|mobile)\b',m[0],re.I)}
+    sites = {}
+    for match in _SITE.finditer(text):
+        address = ' '.join(match['street'].split())
+        if match['unit']:
+            address += ' '+' '.join(match['unit'].split())
+        city = match['city'].title()
+        if re.search(r'\b(?:office|signature|fax|mobile)\b',match[0],re.I):
+            continue
+        sites[op.normalized_address(address),city] = (address,city)
     if len(sites)>1:
         raise ValueError('The current dispatch has more than one site.')
     if not sites:
@@ -169,7 +248,7 @@ def direct_dispatch(message, attachments, documents, confirmed_scope):
     address, city = next(iter(sites.values()))
     if any(prefix in op.normalized_address(address) for prefix in ('170pontiac','3914wesley','3998claussen','3235scashua','3347plattsprings')):
         return None
-    if len({op.normalized_address(m.group()) for m in re.finditer(r'\b'+formats.STREET,text,re.I)})>1:
+    if len({op.normalized_address(m.group()) for m in re.finditer(r'\b'+_STREET+r'\b',text,re.I)})>1:
         raise ValueError('The current dispatch names more than one street address.')
     printed = evidence.printed_identifiers(documents,address,{'pid':pid},attachments)
     kind = op.category_for_subject(text)
@@ -186,7 +265,7 @@ def direct_dispatch(message, attachments, documents, confirmed_scope):
                 city=city,market=market(city),ntp_due='',type=kind,subject=subject,
                 body=graph._plain_text(message['body']['content']),printed_identifiers=printed,
                 crq_id=printed.get('crq_id') or formats.crq_id(subject),incident_id=formats.incident_id(subject),
-                _body_dispatch=True,_format_fallback=True,_incident_check_body=request)
+                _body_dispatch=True,_format_fallback=True,_incident_check_body=formats.without_future_conditions(request))
 
 
 def scheduled_cutover(message, documents):

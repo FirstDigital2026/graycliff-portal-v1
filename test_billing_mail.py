@@ -9,11 +9,13 @@ from contextlib import contextmanager
 def spreadsheet(priced=False):
     codes=['AA'+str(i).zfill(2) for i in range(17)]
     cells=''.join(f'<c r="{col}1" t="inlineStr"><is><t>{code}</t></is></c>' for col,code in zip('BCDEFGHIJKLMNOPQR',codes))
-    cells+='<c r="B2"><v>2</v></c><c r="B27"><v>3</v></c>'
-    if priced:cells+='<c r="B29"><f>B28*12.34</f><v>0</v></c>'
+    rows='<row r="1">'+cells+'</row>'
+    rows+='<row r="2"><c r="B2"><v>2</v></c></row><row r="27"><c r="B27"><v>3</v></c></row>'
+    rows+='<row r="28"><c r="B28"><f>SUM(B2:B27)</f><v>5</v></c><c r="S28" t="inlineStr"><is><t>Totals</t></is></c></row>'
+    if priced:rows+='<row r="29"><c r="B29"><f>B28*12.34</f><v>0</v></c></row>'
     out=io.BytesIO()
     with zipfile.ZipFile(out,'w') as z:
-        z.writestr('xl/worksheets/sheet1.xml','<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">'+cells+'</row></sheetData></worksheet>')
+        z.writestr('xl/worksheets/sheet1.xml','<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'+rows+'</sheetData></worksheet>')
         z.writestr('xl/styles.xml','<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font/></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs></styleSheet>')
         z.writestr('xl/workbook.xml','<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets/></workbook>')
     return out.getvalue()
@@ -30,7 +32,10 @@ class BillingTests(unittest.TestCase):
         self.path=str(Path(__file__).parent/('qa-billing-'+str(uuid.uuid4())+'.sqlite'));self.store=Store();self.sent=[]
         self.payload={'op':'prepare','sheetId':'2515846899388292','rowId':'123','files':{'spreadsheet':'1','map':'2','workbook':'3'},'workbookRequired':True,'rates':{'AA'+str(i).zfill(2):2.25 for i in range(17)}}
         self.route={'to':['customer@example.com'],'cc':['office@example.com'],'subject':'TEST ONLY original','messageId':'<original@example.com>','references':[]}
-        self.patches=[patch.object(b.mail,'resolve_thread',return_value=self.route),patch.object(b.mail.graph,'access_token',return_value='test'),patch.object(b.mail.graph,'_request',side_effect=lambda *a,**kw:self.sent.append(kw))]
+        def recipients(store,method,path,payload):
+            self.assertEqual((method,path,payload),('POST','/fdgc/v1/billing-recipients',{'sheetId':self.payload['sheetId']}))
+            return {'sheetId':payload['sheetId'],'to':['customer@example.com'],'cc':['office@example.com','billing@example.com']}
+        self.patches=[patch.object(b.mail,'resolve_thread',return_value=self.route),patch.object(b.mail,'bridge',side_effect=recipients),patch.object(b.mail.graph,'access_token',return_value='test'),patch.object(b.mail.graph,'_request',side_effect=lambda *a,**kw:self.sent.append(kw))]
         for p in self.patches:p.start()
     def tearDown(self):
         for p in self.patches:p.stop()
@@ -47,9 +52,12 @@ class BillingTests(unittest.TestCase):
         m=BytesParser(policy=policy.default).parsebytes(base64.b64decode(self.sent[0]['body']))
         self.assertEqual(m['In-Reply-To'],'<original@example.com>');self.assertEqual(m['To'],'customer@example.com')
         files={a.get_filename():a.get_payload(decode=True) for a in m.iter_attachments()}
-        self.assertEqual(files['asbuilt.xlsm'],self.store.book);self.assertEqual(files['splice-map.pdf'],self.store.pdf)
-        self.assertNotEqual(files['quantities - Billing.xlsx'],self.store.raw)
-        with zipfile.ZipFile(io.BytesIO(files['quantities - Billing.xlsx'])) as z:
+        self.assertEqual([addr.addr_spec for addr in m['Cc'].addresses],['office@example.com','billing@example.com'])
+        self.assertEqual(set(files),{'asbuilt.xlsm','Splicing Asbuilt (TEST ONLY job).pdf','quantities.xlsx'})
+        self.assertEqual(files['asbuilt.xlsm'],self.store.book);self.assertEqual(files['Splicing Asbuilt (TEST ONLY job).pdf'],self.store.pdf)
+        self.assertNotEqual(files['quantities.xlsx'],self.store.raw)
+        self.assertEqual(b.quantity_totals(self.store.raw)['AA00'],5)
+        with zipfile.ZipFile(io.BytesIO(files['quantities.xlsx'])) as z:
             root=b.ET.fromstring(z.read('xl/worksheets/sheet1.xml'));ns={'s':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
             total=root.find('.//s:c[@r="S29"]',ns)
             self.assertEqual(total.find('s:f',ns).text,'SUM(B29:R29)');self.assertEqual(total.find('s:v',ns).text,'11.25')
