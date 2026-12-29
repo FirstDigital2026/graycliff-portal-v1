@@ -41,6 +41,26 @@ class DirectForms(unittest.TestCase):
         m['body']['content']='Cancel dispatch.<br>'+m['body']['content']
         self.assertIsNone(forms.recover(m,[],None))
 
+    def test_named_signature_without_a_cover_note(self):
+        m=mail(self.start,'Example Sender Manager/Project I\n'+self.first+self.second)
+        self.assertIsNone(forms.recover(m,[],{}))
+        m['from']['emailAddress']['name']='Example Sender'
+        self.assertEqual(forms.recover(m,[],{})['type'],'Outage')
+        m['body']['content']='Hold this.<br>'+m['body']['content']
+        self.assertIsNone(forms.recover(m,[],{}))
+
+    def test_corrective_visit_must_be_current_and_held(self):
+        title='123 Sample Rd Splice Enclosure'
+        update=quote(title,'Please replace the lid on this enclosure. Address is 123 Sample Rd.')
+        old=quote('Previous visit','123 Sample Rd, Cheraw, SC, 29520')
+        m=mail('FW: '+title,update+old)
+        result=forms.recover(m,[],{})
+        self.assertEqual((result['address'].lower(),result['city']),('123 sample rd','Cheraw'))
+        self.assertTrue(result['_pending_order'])
+        for bad in (update,update.replace('is 123','is 124')+old,update+old.replace('123','124'),
+                    update.replace('Please','Canceled. Please')+old,update+old+old.replace('Cheraw','Dillon')):
+            self.assertIsNone(forms.recover(mail('FW: '+title,bad),[],{}))
+
     def test_do_not_resurrect(self):
         for data in [self.first.replace('May 5','May 2')+self.second,
                      self.first+self.second.replace('8Z85E','5Y12E'),

@@ -157,6 +157,16 @@ def _confirmed_order(item,m,files):
 def prepare(store,token,root,m,withdrawn):
     import operations_intake as op
     import billing_closeout,billing_recaps,kinetic_finance
+    text=graph._plain_text(str((m.get('body') or {}).get('content',''))).replace('*','').replace('\xa0',' ')
+    if (re.match(r'^(?:\[external\]\s*)?fw(?:d)?:',str(m.get('subject','')).strip(),re.I)
+            and re.search(r'\bperm(?:anent)?[\s-]+repair\b',str(m.get('subject',''))+' '+text,re.I)):
+        # A forwarded outage repair order can be paperwork for work already done.
+        # An old repair chain needs fresh instructions before a second truck roll.
+        from intake_direct_forms import _same_day
+        if (not _same_day(text,_time(m['receivedDateTime']).replace(tzinfo=None))
+                and not re.search(r'\b(?:please (?:dispatch|send a splicer|start work)|ready to splice)\b',
+                                  assignments.cover_note(m),re.I)):
+            raise ValueError('A forwarded repair needs current dispatch instructions.')
     current=' '.join((assignments.cover_note(m)+' '+assignments.current(m)[1][:500]).split())
     current=re.sub(r'\b(?:when|once) construction is completed\b','on future construction release',current,flags=re.I)
     if re.search(r'\b(?:you (?:already )?(?:done|did|finished|completed)|'
@@ -176,13 +186,21 @@ def prepare(store,token,root,m,withdrawn):
     evidence=any(item.get(k) for k in
             ('_verified_work_order','verified_work_package','_body_dispatch','_ntp_confirmed',
              '_scheduled_cutover','_verified_pid_light_dispatch','incident_id','crq_id'))
-    if not evidence and not item.get('_packets') and not _confirmed_order(item,m,files):
+    future=bool(re.search(r'\b(?:when|once) construction is completed?\b',
+                          ' '.join(graph._plain_text(str((m.get('body') or {}).get('content',''))).split()),re.I))
+    if not item.get('_packets') and (future or not evidence and not _confirmed_order(item,m,files)):
         from intake_direct_forms import recover
+        original=item
+        if future:
+            item={}
         backup=recover(m,files,item)
         if not backup:
             rendered=_rendered(token,root,m)
             if rendered is not m and candidate(rendered):
                 backup=recover(rendered,files,item)
+        if future and (not backup or not backup.get('_pending_order') or any(
+                original.get(k) and original[k]!=backup.get(k) for k in ('pid','wo','market','crq_id','incident_id'))):
+            raise ValueError('Confirm construction release before dispatch.')
         item=backup
     if (not item or item.get('_packets') or item.get('_format_fallback') or not item.get('address')
             or item.get('market') not in op.AREA):
@@ -223,6 +241,8 @@ def _process(store,db,token,sid,root,m,key,stats,withdrawn):
             if phone and str(phone.get('state','')).upper() not in ('ACCEPTED','SUPERSEDED','SENT','VERIFIED_SENT'):
                 item['_office_action']='Confirm technician notification now.'
         issue=item.get('_office_action') or item.get('_source_followup')
+        if item.get('_pending_order') and not issue:
+            issue=item.get('_waiting_for') or item.get('_pending_reason')
         if issue:
             detail+=' Office action: '+issue
             report(db,token,stats,'action:'+key,m.get('subject'),issue,job)
