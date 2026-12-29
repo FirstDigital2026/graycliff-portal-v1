@@ -35,9 +35,8 @@ class Replay(unittest.TestCase):
                      {'keys':['bad']},{'run':'not a label'}):
             with self.subTest(edit=edit), self.assertRaises(ValueError):
                 rp.config(json.dumps(dict(self.spec,**edit)),self.now)
-        with patch.dict(rp.os.environ,{rp.SETTING:''}),patch.object(rp.subprocess,'Popen') as spawn:
-            rp.launch()
-            spawn.assert_not_called()
+        with self.assertRaises(ValueError):
+            rp.config('', self.now)
 
     def test_no_live_store_or_notifications(self):
         boards=rp.SimulatedBoards()
