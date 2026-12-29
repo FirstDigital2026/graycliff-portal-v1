@@ -112,6 +112,8 @@ def finish(store,db,token,jobkey,key,*,expected_route=None,separate=False,recove
     if not row or row['message_key']!=key:return None
     if row['state']!='WAITING_SOURCE' or (recovery and row['draft'] is not None):return row['state']
     try:
+        import intake_readback
+        intake_readback.recheck(store,db,jobkey,key)
         mail.initialize(db)
         with db() as c:policy=c.execute("SELECT value FROM mail_bridge_meta WHERE key='live_after'").fetchone()
         if not mail.SEND_ARMED or not policy or not mail.after_activation(row['created_at'],policy[0]):
@@ -383,6 +385,8 @@ def office_status(store, db, jobkey, action='status'):
         raise ValueError('The original intake must be confirmed before retrying an acknowledgment.')
     if not intake.retained_import(store,key,jobkey):
         raise ValueError('The original assignment could not be confirmed on this job.')
+    import intake_readback
+    intake_readback.recheck(store,db,jobkey,key)
     with db() as connection:
         claimed = connection.execute("UPDATE intake_receipts SET state='WAITING_SOURCE',draft=NULL,detail=? WHERE job_key=? AND message_key=? AND state=?",
                                      ('Office requested a verified retry.', jobkey,key,state)).rowcount

@@ -263,6 +263,8 @@ def _handle(store, db, payload):
             stats['attachment_followup'] = intake.capture_review_files(
                 store, token, message, intake.AREA[market.title()], int(rid), files, key, stream=stream)
         jobkey = recovered
+        import intake_readback
+        intake_readback.recheck(store,db,jobkey,key)
     else:
         item['_review_target'] = expected
         files, stream = intake.review_attachment_inputs(token, message['id'])

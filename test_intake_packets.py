@@ -204,8 +204,17 @@ class PacketTests(unittest.TestCase):
             stack.enter_context(patch.object(intake, 'ensure_columns'))
             stack.enter_context(patch.object(intake, 'retained_import', return_value=True))
             stack.enter_context(patch.dict('sys.modules', {'field_documents': Mock()}))
-            write = stack.enter_context(patch.object(intake, 'write',
-                                                     side_effect=[{'id': 101}, None, {'id': 102}, None]))
+            from intake_replay import SimulatedBoards
+            boards=SimulatedBoards()
+            self.store.get_sheet.side_effect=boards.get_sheet
+            real_write=intake.write
+            ids=iter([101,102])
+            def persist(store,sid,values,rid=None):
+                row=real_write(boards,sid,values,rid)
+                if rid is None:
+                    row['id']=next(ids)
+                return row
+            write=stack.enter_context(patch.object(intake,'write',side_effect=persist))
             finish = stack.enter_context(patch('intake_receipt.finish', return_value='ACCEPTED'))
             audit = stack.enter_context(patch.object(intake, 'audit'))
             move = stack.enter_context(patch.object(intake.graph, 'move_message'))

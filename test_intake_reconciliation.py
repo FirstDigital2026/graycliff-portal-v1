@@ -11,10 +11,18 @@ class Store:
     def __init__(self, market='Columbia', **values):
         self.market=market
         self.values=values
+        self.rid=99
+
+    def write(self,sid,values,rid=None):
+        if rid is None:
+            self.rid=100
+        self.values.update(values)
+        return {'id':self.rid}
+
     def get_sheet(self,sid,**kw):
         if sid!=intake.SEARCH_SHEETS[self.market]:return {'columns':[],'rows':[]}
         columns=[{'id':i,'title':name} for i,name in enumerate(self.values,1)]
-        return {'columns':columns,'rows':[{'id':99,'cells':[{'columnId':c['id'],'value':self.values[c['title']]} for c in columns]}]}
+        return {'columns':columns,'rows':[{'id':self.rid,'cells':[{'columnId':c['id'],'value':self.values[c['title']]} for c in columns]}]}
 
 
 class ReconciliationTests(unittest.TestCase):
@@ -58,7 +66,7 @@ class ReconciliationTests(unittest.TestCase):
         store=Store();store.list_sheets=lambda:[]
         item=dict(pid='7999991',wo='',address='901 Fictional Dr',city='Newberry',market='Columbia',type='Standard',ntp_due='',body='Ready for scheduling',subject='PID 7999991 NTP')
         writes=[]
-        def write(store,sid,values,rid=None):writes.append(values);return {'id':100}
+        def write(store,sid,values,rid=None):writes.append(values);return store.write(sid,values,rid)
         with patch.object(intake,'write',side_effect=write),patch.object(intake,'ensure_columns'),patch.object(intake,'capture_email_files'),patch.dict('sys.modules',{'field_documents':Mock(sync_row=Mock())}):
             result=intake.save_message(store,'fake',self.message('Spectrum'),item,[],'x'*64,dict(created=0,updated=0))
         self.assertEqual(result,'columbia:100')
@@ -69,7 +77,7 @@ class ReconciliationTests(unittest.TestCase):
     def test_link_to_completed_job_preserves_status_and_dates(self):
         store=Store('History',**{'Task Name':'7999991 · 901 Fictional Dr','Portal Project ID':'7999991','Status':'Billed','Due Date':'2026-09-01','Portal Billing Status':'Submitted'})
         item=dict(pid='7999991',wo='',address='901 Fictional Dr',city='',market='Columbia',type='Standard',ntp_due='2026-11-01',body='Source followup',subject='PID 7999991')
-        with patch.object(intake,'write',return_value={'id':99}) as write,patch.object(intake,'ensure_columns'),patch.object(intake,'capture_email_files') as capture:
+        with patch.object(intake,'write',side_effect=Store.write) as write,patch.object(intake,'ensure_columns'),patch.object(intake,'capture_email_files') as capture:
             result=intake.save_message(store,'fake',self.message('Spectrum'),item,[],'x'*64,dict(created=0,updated=0))
         self.assertEqual(result,'history:99')
         self.assertNotIn('Status',write.call_args.args[2]);self.assertNotIn('Due Date',write.call_args.args[2])
@@ -106,7 +114,7 @@ class ReconciliationTests(unittest.TestCase):
         store=Store(**{'Task Name':'902 Fictional Hwy','Portal Job Type':'Outage','Portal Incident ID':'EV-FICTIONAL','Portal Email Threads':'["fictional-thread"]','Status':'Field complete'})
         message=dict(self.message('Spectrum'),conversationId='fictional-thread')
         item=dict(pid='',wo='',address='901 Fictional Dr',city='Newberry',market='Columbia',type='Outage',ntp_due='',incident_id='INC009999991111',subject=message['subject'],body='Move crews to the confirmed damage site')
-        with patch.object(intake,'write',return_value={'id':99}) as write,patch.object(intake,'ensure_columns'),patch.object(intake,'capture_email_files'),patch.dict('sys.modules',{'field_documents':Mock(sync_row=Mock())}):
+        with patch.object(intake,'write',side_effect=Store.write) as write,patch.object(intake,'ensure_columns'),patch.object(intake,'capture_email_files'),patch.dict('sys.modules',{'field_documents':Mock(sync_row=Mock())}):
             result=intake.save_message(store,'fake',message,item,[],'x'*64,dict(created=0,updated=0))
         self.assertEqual(result,'columbia:99')
         first=write.call_args_list[0].args[2]

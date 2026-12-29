@@ -93,9 +93,10 @@ def _retire(c,key):
               ('Sending','Accepted','Delivery could not be confirmed'))""",(key,key))
 
 
-def _conditions(db,group,problems):
+def _conditions(db,group,problems,*,complete=True):
     """Alert once until resolution. A recurrence is a different incident."""
     prefix=group+'/'
+    current=set()
     with db() as c:
         active={name for name, in c.execute(
             'SELECT name FROM intake_conditions WHERE active=1 AND name LIKE ?',(prefix+'%',))}
@@ -111,15 +112,17 @@ def _conditions(db,group,problems):
                 c.execute('INSERT OR REPLACE INTO intake_conditions VALUES (?,?,1,?)',(name,generation,warning))
                 c.execute('INSERT OR IGNORE INTO intake_warnings(key,subject,reason,job) VALUES (?,?,?,?)',
                           (warning,str(subject or '')[:250],reason[:450],job))
-            if group=='assignment':
+            current.add(warning)
+            if group=='assignment' or key.startswith('missing-window:'):
                 # A missing assignee can become a phone verification issue
                 # with the same source, even before the first board scan.
                 c.execute('UPDATE intake_warnings SET subject=?,reason=?,job=? WHERE key=?',
                           (str(subject or '')[:250],reason[:450],job,warning))
-        for name in active:
+        for name in active if complete else ():
             warning=c.execute('SELECT warning FROM intake_conditions WHERE name=?',(name,)).fetchone()[0]
             _retire(c,warning)
             c.execute('UPDATE intake_conditions SET active=0 WHERE name=?',(name,))
+    return current
 
 
 def _warn(db,key,subject,reason,job=''):
@@ -180,7 +183,8 @@ def _deliver(db,token,key,stats,*,jobs=None,initial=False):
         if dispatch and jobs is not None:
             with db() as c:
                 if not _dispatch_current(c,key,job,reason,jobs):
-                    _retire(c,key)
+                    if not stats.get('unavailableBoards'):
+                        _retire(c,key)
                     return
         result=alerts.notify(db,token,key,subject,reason,job_key=job,retry_verified=state=='Rejected')
         if result=='Accepted':
@@ -226,6 +230,8 @@ def _flush(db,token,stats,*,jobs=None):
         c.execute("""DELETE FROM intake_warnings WHERE key IN
                      (SELECT message_key FROM intake_office_alerts WHERE state IN ('Verified in Sent Items','Superseded'))""")
         stats['officeAlertsPending']=c.execute('SELECT COUNT(*) FROM intake_warnings').fetchone()[0]
+    # Sent Items indexing lag is not a failed office notification.
+    stats['officeDeliveryIssues']=len(office_delivery_issues(db,limit=100))
 
 
 def _service(db,kind,reason):
@@ -425,10 +431,31 @@ def _assignment_issues(store,db,targets,stats,since,now):
     return problems
 
 
+def _last_window(v,planned):
+    """Extend expiration only for a matching, ordered daily appointment."""
+    first=str(v.get('Notes') or '').partition('\n')[0].strip()
+    match=re.fullmatch(r'(CRQ[0-9]{6,15}) \| (20[0-9]{2}-[0-9]{2}-[0-9]{2}'
+                       r'(?:, 20[0-9]{2}-[0-9]{2}-[0-9]{2}){1,13}) \| '
+                       r'([0-2][0-9]):([0-5][0-9])-([0-2][0-9]):([0-5][0-9]) ET',first)
+    if not match or match[1]!=str(v.get('Portal CRQ ID') or '').strip().upper():
+        return planned
+    start,minute,end,finish=map(int,match.group(3,4,5,6))
+    if max(start,end)>23 or not 0<((end-start)*60+finish-minute)%1440<=960:
+        return planned
+    dates=match[2].split(', ')
+    if any((planned+timedelta(days=i)).isoformat()!=day for i,day in enumerate(dates)):
+        return planned
+    return planned+timedelta(days=len(dates)-1)
+
+
 def _readiness(v,job,title,now,problems):
     """Flag unresolved, operationally relevant problems without rescheduling work."""
     from zoneinfo import ZoneInfo
-    if not _norm(v.get('Task Name')) or v.get('Portal Original Job Key'):
+    status=_norm(v.get('Status'))
+    if (not _norm(v.get('Task Name')) or v.get('Portal Original Job Key')
+            or _norm(v.get('Archived')) in ('true','yes','1','checked')
+            or status in ('archived','deleted','dismissed') or v.get('Date Completed')
+            or _norm(v.get('Done')) in ('true','yes','1','checked')):
         return
     review=str(v.get('Portal Field Document Review') or '')
     warnings=sorted({line.strip() for line in review.splitlines()
@@ -438,18 +465,25 @@ def _readiness(v,job,title,now,problems):
         problems['field-check:'+job+':'+stamp]=(title,
             'Some field documents need attention. Check the private originals and the field visibility notes before dispatch.',job)
     raw=str(v.get('Portal Planned Date') or '').strip()
+    if (not raw and _norm(v.get('Portal Job Type')) in ('crq','project')
+            and status not in ('hold','on hold','held','pending','waiting')
+            and re.fullmatch(r'CRQ[0-9]{6,15}',str(v.get('Portal CRQ ID') or '').strip(),re.I)):
+        problems['missing-window:'+job+':'+_norm(v['Portal CRQ ID'])]=(title,'The active CRQ has no planned date. '
+            'Confirm the work window before dispatch. No schedule was changed.',job)
+        return
     if not raw or not (v.get('Portal CRQ ID') or _norm(v.get('Portal Job Type'))=='crq'
                        or re.search(r'\bCRQ(?:\d+)?\b',title,re.I)):
         return
     local=now.astimezone(ZoneInfo('America/New_York'))
     try:
         planned=datetime.strptime(raw,'%Y-%m-%d').date()
+        planned=_last_window(v,planned)
         # Overnight work may legitimately finish the morning after its start.
         through=local-timedelta(hours=8) if _norm(v.get('Portal Work Shift'))=='night' else local
         if planned>=through.date():
             return
         detail='The planned CRQ window dated '+planned.isoformat()+' has passed.'
-    except ValueError:
+    except (ValueError,OverflowError):
         detail='The planned CRQ date could not be verified.'
     problems['window-check:'+job+':'+hashlib.sha256(raw.encode()).hexdigest()[:16]]=(title,
         detail+' Confirm completion or obtain a replacement window before dispatch. No dates or holds were changed.',job)
@@ -458,15 +492,13 @@ def _readiness(v,job,title,now,problems):
 def _operational_boards(store,db,stats):
     """A missing sheet must not look like an empty board or a healthy poll."""
     import operations_intake as op
+    from smartsheet_api import SmartsheetClient,validate_job_sheet
     boards = []
     unavailable = []
     for market, sid in op.AREA.items():
         try:
             sheet = store.get_sheet(sid,force=True)
-            if (not isinstance(sheet,dict) or not isinstance(sheet.get('rows'),list)
-                    or not isinstance(sheet.get('columns'),list)
-                    or ('id' in sheet and str(sheet['id'])!=str(sid))):
-                raise ValueError('Incomplete board response.')
+            validate_job_sheet(sheet,sid,active=True,require_metadata=isinstance(store,SmartsheetClient))
             boards.append((market,sid,sheet))
         except Exception:
             unavailable.append(market)
@@ -474,14 +506,13 @@ def _operational_boards(store,db,stats):
                 'The '+market+' job sheet could not be read. Check Smartsheet access and Deleted Items. '
                 'Verify incoming work and crew dispatch in Outlook until the original sheet is available. '
                 'Check existing jobs before creating replacements.', '') for market in unavailable}
-    _conditions(db,'boards',problems)
+    _conditions(db,'boards',problems,complete=not unavailable)
     if unavailable:
         stats['unavailableBoards'] = unavailable
-        raise RuntimeError('Operational board unavailable.')
     return boards
 
 
-def _boards(store,db,stats,since,now):
+def _boards(store,db,stats,since,now,*,token=None):
     import operations_intake as op
     jobs={}
     holds,unassigned,targets={},{},[]
@@ -489,7 +520,9 @@ def _boards(store,db,stats,since,now):
     released=[]
     with db() as c:
         tracked={job:(source,stamp) for job,source,stamp in c.execute('SELECT job,source,released FROM intake_held_sources')}
-    for market,sid,sheet in _operational_boards(store,db,stats):
+    boards=_operational_boards(store,db,stats)
+    partial=bool(stats.get('unavailableBoards'))
+    for market,sid,sheet in boards:
         for row in sheet['rows']:
             v=op.vals(sheet,row)
             job=market.lower()+':'+str(row['id'])
@@ -502,10 +535,10 @@ def _boards(store,db,stats,since,now):
             source=str(v.get('Portal Intake Key') or '')
             held=_norm(v.get('Status'))=='on hold'
             _readiness(v,job,str(title),now,readiness)
-            if held and source and tracked.get(job)!=(source,None):
+            if not partial and held and source and tracked.get(job)!=(source,None):
                 with db() as c:
                     c.execute('INSERT OR REPLACE INTO intake_held_sources VALUES (?,?,NULL)',(job,source))
-            elif not held and source and job in tracked and tracked[job][0]==source:
+            elif not partial and not held and source and job in tracked and tracked[job][0]==source:
                 stamp=tracked[job][1]
                 if stamp is None:
                     with db() as c:
@@ -524,18 +557,76 @@ def _boards(store,db,stats,since,now):
                     targets.append((job,v,title))
     problems=_assignment_issues(store,db,targets,stats,since,now)
     stats['assignmentWarnings']=len(problems)
-    _conditions(db,'assignment',{**unassigned,**problems})
+    current=_conditions(db,'assignment',{**unassigned,**problems},
+                        complete=not partial and not stats.get('directoryUnavailable'))
+    if partial:
+        # Only freshly proven issues from readable boards may initiate a send.
+        # Older claims cannot be retired or retried on an incomplete snapshot.
+        if current and token:
+            with db() as c:
+                due=[key for key, in c.execute(
+                    "SELECT key FROM intake_warnings WHERE checked<? ORDER BY checked,key",
+                    (time.time()-180,)) if key in current]
+            for key in due[:12]:
+                try:
+                    _deliver(db,token,key,stats,jobs=jobs)
+                except Exception:
+                    stats['alertCheckErrors']=stats.get('alertCheckErrors',0)+1
+        raise RuntimeError('Operational board unavailable.')
     _conditions(db,'hold',holds)
     stats['fieldWarnings']=sum(k.startswith('field-check:') for k in readiness)
     stats['windowWarnings']=len(readiness)-stats['fieldWarnings']
+    missing=defaultdict(list)
+    for key in list(readiness):
+        if key.startswith('missing-window:'):
+            item=readiness.pop(key)
+            missing[item[2].split(':')[0]].append((key,item))
+    stats['missingWindowDates']=sum(map(len,missing.values()))
+    # One notice per affected market prevents a flood from legacy jobs.
+    for area,items in missing.items():
+        if len(items)==1:
+            key,item=items[0]
+            readiness[key]=item
+        else:
+            readiness['missing-window:'+area]=(area.title()+' CRQ schedules need review',
+                str(len(items))+' active CRQs have no planned date. Confirm work windows before dispatch.','')
     _conditions(db,'readiness',readiness)
-    with db() as c:
-        for job,source,title in released:
-            row=c.execute('SELECT state FROM intake_receipts WHERE job_key=? AND message_key=?',(job,source)).fetchone()
-            if not row or row[0]!='VERIFIED_SENT':
-                _warn(db,'receipt:'+job,title,'This hold was released without a verified acknowledgment. Check the original thread before sending anything.',job)
-                stats['releasedWarnings']=stats.get('releasedWarnings',0)+1
+    for job,source,title in released:
+        if _released_receipt(db,token,job,source,stats,now):
+            with db() as c:
+                _retire(c,'receipt:'+job)
+                c.execute('DELETE FROM intake_held_sources WHERE job=? AND source=? AND released IS NOT NULL',(job,source))
+            continue
+        _warn(db,'receipt:'+job,title,'This hold was released without a verified acknowledgment. Check the original thread before sending anything.',job)
+        stats['releasedWarnings']=stats.get('releasedWarnings',0)+1
     return jobs
+
+
+def _released_receipt(db,token,job,source,stats,now):
+    """A hold can outlast the normal 24-hour receipt scan. Check only, never send."""
+    cache='source:released:'+job+':'+source
+    with db() as c:
+        row=c.execute('SELECT state,draft FROM intake_receipts WHERE job_key=? AND message_key=?',
+                      (job,source)).fetchone()
+        if not row or row[0]=='VERIFIED_SENT':
+            return bool(row)
+        if not token or not row[1] or row[0] not in ('ACCEPTED','DISPATCHING','UNCERTAIN','CHECK_SENT'):
+            return False
+        if c.execute('SELECT 1 FROM intake_inspections WHERE key=? AND checked>?',
+                     (cache,now.timestamp()-3600)).fetchone():
+            return False
+    try:
+        if receipts._verify_sent(db,token,dict(job_key=job,message_key=source,state=row[0],draft=row[1])):
+            stats['releasedVerified']=stats.get('releasedVerified',0)+1
+            return True
+    except receipts.ReceiptMismatch:
+        pass
+    except Exception:
+        stats['sourceCheckErrors']=stats.get('sourceCheckErrors',0)+1
+        return False
+    with db() as c:
+        c.execute('INSERT OR REPLACE INTO intake_inspections VALUES (?,?)',(cache,now.timestamp()))
+    return False
 
 
 def _claims(db,entries,now,stats):
@@ -669,7 +760,7 @@ def _sweep(store,db,token,entries,since,now,stats):
     _service(db,'office-delivery','An office alert was returned or delayed. Verify office notification delivery and check the portal for pending work.'
              if stats.get('officeAlertBounces') else '')
     _service(db,'mail-metadata','One or more mailbox headers could not be read. Check the original messages.' if stats.get('unreadableHeaders') else '')
-    jobs=_boards(store,db,stats,since,now)
+    jobs=_boards(store,db,stats,since,now,token=token)
     history=_history(store,jobs,by_key,since,stats)
     if not stats.get('historyUnavailable'):
         _conditions(db,'duplicate',history[-1])
@@ -799,6 +890,11 @@ def reconcile(store,db,token,sid,stats,*,at=None):
                       'Last completed check was '+last.isoformat()+'. Verify that all jobs and acknowledgments were recovered.')
             if prior.get('watchErrors'):
                 stats['watchResumed']=1
+            # These two steps can fail outside the normal warning path.
+            # Queue one durable notice when the monitor can write again.
+            recovery=prior.get('watchErrors') and prior.get('watchErrorStep') in ('initialization','office notifications')
+            _service(db,'monitor-recovery','An earlier intake verification or office notification check failed. '
+                     'Check the intake queue and verify any outstanding dispatch alerts.' if recovery else '')
             checked=_date(prior.get('watchChecked'))
             if not checked or not timedelta()<=now-checked<timedelta(minutes=4):
                 step='rotation'
@@ -816,8 +912,8 @@ def reconcile(store,db,token,sid,stats,*,at=None):
                 stats['watchChecked']=now.isoformat()
             else:
                 for name in ('watchChecked','rotationWarnings','receiptWarnings','inboundChecked','blankJobTitles',
-                             'unassignedOutages','undocumentedHolds','fieldWarnings','windowWarnings','missingIntake','unresolvedIntake','sourceCheckErrors','staleClaims',
-                             'assignmentWarnings','missingReceiptRecords','releasedWarnings','duplicateLedger','duplicateSources',
+                             'unassignedOutages','undocumentedHolds','fieldWarnings','windowWarnings','missingWindowDates','missingIntake','unresolvedIntake','sourceCheckErrors','staleClaims',
+                             'assignmentWarnings','missingReceiptRecords','releasedWarnings','releasedVerified','duplicateLedger','duplicateSources',
                              'deliveryReports','officeAlertBounces','unreadableHeaders','linkWarnings','priorArchiveDuplicates','directoryUnavailable','historyUnavailable'):
                     if name in prior:
                         stats[name]=prior[name]
