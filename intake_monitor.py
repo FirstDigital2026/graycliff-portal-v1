@@ -7,6 +7,7 @@ It cannot create jobs, release holds, move mail or send customer receipts.
 import hashlib
 import json
 import re
+import sqlite3
 import time
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote, urlencode
@@ -92,7 +93,7 @@ def _service(db,kind,reason):
                 c.execute("""UPDATE intake_warnings SET subject='Automatic intake resumed',
                         reason=reason||' The latest check recovered. Check work received during the interruption.'
                         WHERE key=? AND checked=0""",(key+':'+str(int(prior[0])),))
-            c.execute('DELETE FROM intake_inspections WHERE key=?',(key,))
+                c.execute('DELETE FROM intake_inspections WHERE key=?',(key,))
             return
         c.execute('INSERT OR IGNORE INTO intake_inspections VALUES (?,?)',(key,time.time()))
         stamp=c.execute('SELECT checked FROM intake_inspections WHERE key=?',(key,)).fetchone()[0]
@@ -271,12 +272,38 @@ def _sweep(store,db,token,entries,since,now,stats):
                 stats['sourceCheckErrors']=stats.get('sourceCheckErrors',0)+1
 
 
+def _prepare(db,stats,now):
+    # A simultaneous billing write can temporarily hold SQLite's writer.
+    # Retry only this local transaction, before any Graph or job operations.
+    for attempt in range(2):
+        try:
+            _setup(db)
+            with db() as c:
+                c.execute("DELETE FROM intake_inspections WHERE key LIKE 'source:%' AND checked<?",
+                          (now.timestamp()-172800,))
+            return
+        except sqlite3.OperationalError as exc:
+            if attempt or getattr(exc,'sqlite_errorcode',None) not in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
+                raise
+            stats['watchDBRetry']=1
+            time.sleep(0.4)
+
+
+def _failure(stats,step,exc):
+    # Keep provider details out of both the ledger and application logs.
+    stats['watchErrors']=1
+    stats['watchErrorStep']=step
+    print('Independent intake verification deferred:',step,type(exc).__name__,flush=True)
+
+
 def reconcile(store,db,token,sid,stats,*,at=None):
     """A failed cross-check never reverses an import or starts a second save."""
     import operations_intake as op
     now=at or datetime.now(timezone.utc)
+    step='initialization'
     try:
-        _setup(db)
+        _prepare(db,stats,now)
+        step='poll history'
         _service(db,'poll','')
         failures=('ledgerWriteDeferred','interruptedSaves','malformedMessages','intakeCheckErrors',
                   'receiptCheckDeferred','reviewRetryDeferred')
@@ -284,6 +311,7 @@ def reconcile(store,db,token,sid,stats,*,at=None):
             _service(db,name,('Check mailbox history and retained originals. Intake reported '+name+
                               '. Verify jobs before retrying.') if stats.get(name) else '')
         try:
+            step='intake ledger'
             sheet=store.get_sheet(sid,force=True)
             entries=[op.vals(sheet,r) for r in sheet['rows']]
             system=next((v for v in entries if v.get('Message Key')=='SYSTEM'),{})
@@ -296,22 +324,26 @@ def reconcile(store,db,token,sid,stats,*,at=None):
             with db() as c:
                 c.execute("INSERT OR IGNORE INTO intake_inspections VALUES ('start',?)",(baseline.timestamp(),))
                 since=datetime.fromtimestamp(c.execute("SELECT checked FROM intake_inspections WHERE key='start'").fetchone()[0],timezone.utc)
-                c.execute("DELETE FROM intake_inspections WHERE key LIKE 'source:%' AND checked<?",(now.timestamp()-172800,))
             stats['watchSince']=since.isoformat()
             if last and now-last>timedelta(minutes=12):
                 _warn(db,'restart:'+last.isoformat(),'Intake resumed after a gap',
                       'Last completed check was '+last.isoformat()+'. Verify that all jobs and acknowledgments were recovered.')
+            if prior.get('watchErrors'):
+                stats['watchResumed']=1
             checked=_date(prior.get('watchChecked'))
             if not checked or not timedelta()<=now-checked<timedelta(minutes=4):
+                step='rotation'
                 gaps=coverage.coverage_alerts(store,at=now,lookahead_hours=72)
                 stats['rotationWarnings']=len(gaps)
                 for key,reason in gaps:
                     _warn(db,key,'On-call coverage needs attention',reason)
+                step='acknowledgments'
                 issues=receipts.reconcile_recent(db,token)
                 stats['receiptWarnings']=len(issues)
                 for issue in issues:
                     _warn(db,'receipt:'+issue['job_key'],'Job acknowledgment needs attention',
                           str(issue['state'])+'. '+issue['detail'],issue['job_key'])
+                step='mailbox and retained originals'
                 _sweep(store,db,token,entries,since,now,stats)
                 stats['watchChecked']=now.isoformat()
             else:
@@ -320,10 +352,10 @@ def reconcile(store,db,token,sid,stats,*,at=None):
                     if name in prior:
                         stats[name]=prior[name]
             _service(db,'verification','One or more retained sources could not be checked. Verify the affected jobs.' if stats.get('sourceCheckErrors') else '')
-        except Exception:
-            stats['watchErrors']=1
+        except Exception as exc:
+            _failure(stats,step,exc)
             _service(db,'verification','The independent mailbox, coverage or receipt check could not finish. Check the portal and mailbox.')
+        step='office notifications'
         _flush(db,token,stats)
-    except Exception:
-        stats['watchErrors']=1
-        print('Independent intake verification deferred.',flush=True)
+    except Exception as exc:
+        _failure(stats,step,exc)
