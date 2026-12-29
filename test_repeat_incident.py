@@ -131,6 +131,29 @@ class RepeatIncident(unittest.TestCase):
         self.seed('History',**{'Task Name':'','Portal Email Threads':'["new-thread"]'})
         self.review()
 
+    def test_reply_target_gets_a_fresh_identity_check(self):
+        self.seed()
+        sid=op.AREA['Florence']
+        rid=self.board.get_sheet(sid)['rows'][0]['id']
+        op.confirm_reply_target(self.board,sid,rid)
+        op.write(self.board,sid,{'Task Name':'  '},rid)
+        with self.assertRaises(GuardReview):
+            op.confirm_reply_target(self.board,sid,rid)
+        with self.assertRaises(GuardReview):
+            op.confirm_reply_target(self.board,sid,'missing')
+
+    def test_no_phone_notification_after_a_hold_or_close(self):
+        self.seed(**{'Portal Claimed By':'Synthetic'})
+        sid=op.AREA['Florence']
+        rid=self.board.get_sheet(sid)['rows'][0]['id']
+        with patch('mail_automation.bridge') as send:
+            for status in ('On hold','Hold','Complete','Cancelled','Deleted','Archived','Resolved'):
+                with self.subTest(status=status):
+                    op.write(self.board,sid,{'Status':status},rid)
+                    result=op.notify_import_assignment(self.board,'florence:'+str(rid),'old-source')
+                    self.assertEqual(result['state'],'NEEDS_ATTENTION')
+            send.assert_not_called()
+
     def test_missing_or_malformed_thread_list_is_not_a_match(self):
         for stored in ('','[]','null','"new-thread"','{"new-thread":true}','not json'):
             with self.subTest(stored=stored):

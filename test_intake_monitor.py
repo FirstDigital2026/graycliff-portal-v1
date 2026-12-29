@@ -114,6 +114,36 @@ class Monitor(unittest.TestCase):
         self.assertIn('no matching active row',self.messages[0].get_content())
         self.store._request.assert_not_called()
 
+    def test_imported_blank_title_one_private_alert_until_repaired(self):
+        board=op.AREA['Florence']
+        old=dict(self.entry,Subject='Private assignment',**{'Received At':self.age(43200)})
+        followup=dict(old,**{'Message Key':'b'*64})
+        self.sheets[board]=sheet({'Task Name':' \t '},{})
+        for _ in range(4):
+            self.assertEqual(self.run_pass(old,followup)['blankJobTitles'],1)
+        self.assertEqual(len(self.messages),1)
+        alert=self.messages[0]
+        self.assertEqual(str(alert['To']),alerts.RECIPIENT)
+        self.assertFalse(alert['Cc'] or alert['Bcc'])
+        self.assertIn('blank Task Name',alert.get_content())
+        self.assertIn('job=florence%3A1',alert.get_content())
+        self.assertNotIn('Private assignment',alert.get_content())
+        self.sheets[board]=sheet(self.job)
+        self.assertEqual(self.run_pass(old)['blankJobTitles'],0)
+        self.sheets[board]=sheet({})
+        self.assertEqual(self.run_pass(old)['blankJobTitles'],1)
+        self.assertEqual(len(self.messages),2)
+        self.store._request.assert_not_called()
+
+    def test_blank_title_skips_archived_dismissed_and_unlinked_rows(self):
+        self.sheets[op.AREA['Florence']]=sheet({}, {'Archived':True},{'Status':'Canceled'},
+            {'Status':'Completed'},{'Portal Billing Status':'Submitted'},{},{})
+        self.sheets[op.SEARCH_SHEETS['History']]=sheet({'Portal Original Job Key':'florence:1'})
+        entries=[{'Message Key':hashlib.sha256(str(i).encode()).hexdigest(),'Job Key':'florence:'+str(i),
+                  'Received At':self.age(43200),'State':'Dismissed' if i==6 else 'Imported'} for i in range(1,7)]
+        self.assertEqual(self.run_pass(*entries)['blankJobTitles'],0)
+        self.assertFalse(self.messages)
+
     def test_split_parent_needs_exact_child_and_late_import_is_checked(self):
         parent=dict(self.entry,**{'Job Key':'','Detail':'Separate work orders imported: florence:1, columbia:2'})
         self.run_pass(parent)

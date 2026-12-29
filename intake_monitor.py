@@ -535,6 +535,28 @@ def _sweep(store,db,token,entries,since,now,stats):
     history=_history(store,jobs,by_key,since,stats)
     if not stats.get('historyUnavailable'):
         _conditions(db,'duplicate',history[-1])
+        # A title can disappear long after import. Check every linked active
+        # row, even when the source is outside the mailbox lookback window.
+        sources,transfers,_,duplicates=history
+        blank={}
+        for key,entry in by_key.items():
+            job=str(entry.get('Job Key') or '')
+            if (entry.get('State')!='Imported' or key in private or job not in jobs
+                    or job in transfers or 'duplicate:'+key in duplicates
+                    or sources.get(key) and job not in sources[key]):
+                continue
+            values=jobs[job][0]
+            status=_norm(values.get('Status'))
+            if (_norm(values.get('Task Name')) or values.get('Portal Original Job Key')
+                    or _norm(values.get('Archived')) in ('true','yes','1','checked')
+                    or status in ('archived','dismissed','deleted') or values.get('Date Completed')
+                    or status!='on hold' and not receipts._active(job.split(':')[0],values)):
+                continue
+            blank['blank-title:'+job]=('Imported job has a blank Task Name',
+                'Check the original email and restore the title on the existing row '+job+
+                '. Verify the job before creating another record.',job)
+        stats['blankJobTitles']=len(blank)
+        _conditions(db,'blank-title',blank)
     counts=defaultdict(int)
     for entry in entries:
         counts[str(entry.get('Message Key'))]+=1
@@ -653,7 +675,7 @@ def reconcile(store,db,token,sid,stats,*,at=None):
                 _sweep(store,db,token,entries,since,now,stats)
                 stats['watchChecked']=now.isoformat()
             else:
-                for name in ('watchChecked','rotationWarnings','receiptWarnings','inboundChecked',
+                for name in ('watchChecked','rotationWarnings','receiptWarnings','inboundChecked','blankJobTitles',
                              'unassignedOutages','undocumentedHolds','fieldWarnings','windowWarnings','missingIntake','unresolvedIntake','sourceCheckErrors','staleClaims',
                              'assignmentWarnings','missingReceiptRecords','releasedWarnings','duplicateLedger','duplicateSources',
                              'deliveryReports','officeAlertBounces','unreadableHeaders','linkWarnings','priorArchiveDuplicates','directoryUnavailable','historyUnavailable'):
