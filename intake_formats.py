@@ -7,7 +7,8 @@ import graph_import as graph
 PUSH = re.compile(r'\bpush[ -]+light\b',re.I)
 NODE = re.compile(r'\b\d[A-Z]\d{1,3}E\b',re.I)
 STREET = r"\d{1,6}\s+(?:US\s+\d+|[A-Za-z0-9 .#'\-]+?\s(?:RD|ROAD|ST|STREET|AVE|AVENUE|DR|DRIVE|CT|COURT|LN|LANE|HWY|HIGHWAY|BLVD|BOULEVARD|CIR|CIRCLE|WAY|PKWY|PARKWAY|TRACE|TRCE))(?:\s+(?:EXT|EXTENSION))?(?:\s+(?:N|S|E|W|NE|NW|SE|SW))?"
-EXTRA_CITIES = {'ninety six':'Columbia','blackville':'Columbia','eastover':'Columbia','mcbee':'Florence','cheraw':'Florence','lynchburg':'Florence','aiken':'Columbia','jackson':'Columbia','barnwell':'Columbia','orangeburg':'Columbia','blair':'Columbia','summerton':'Columbia','edgefield':'Columbia','johnston':'Columbia'}
+EXTRA_CITIES = {'ninety six':'Columbia','blackville':'Columbia','eastover':'Columbia','mcbee':'Florence','cheraw':'Florence','lynchburg':'Florence','aiken':'Columbia','jackson':'Columbia','barnwell':'Columbia','orangeburg':'Columbia','blair':'Columbia','summerton':'Columbia','edgefield':'Columbia','johnston':'Columbia',
+                'society hill':'Florence','ballentine':'Columbia','cameron':'Columbia','branchville':'Columbia'}
 
 def newer_source(incoming, previous):
     if not previous:return True
@@ -131,6 +132,10 @@ def trusted_no_light(message, body):
     return sender.endswith('@firstdigitalsc.com') and bool(re.search(r'(?im)^\s*From:\s*[^\r\n]*@graycliffent\.com\b',body))
 
 def without_future_conditions(text):
+    # "Helping get this temp and address completed" describes planned work.
+    text = re.sub(r'\b(?:helping|working to)\s+get\s+(?:this|the)\s+'
+                  r'(?:temp(?:orary)?(?:\s+feed)?\s+and\s+)?(?:address|feed)\s+completed\b',
+                  ' ', text, flags=re.I)
     # Only remove the condition itself. An actual resolution elsewhere in
     # the same message must still block a fresh dispatch.
     return re.sub(

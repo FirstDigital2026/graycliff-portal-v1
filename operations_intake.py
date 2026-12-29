@@ -747,7 +747,13 @@ def verified_regular_assignment(message, attachments, documents):
         order = graph._extract_work_order_document(matching_docs, wo)
     else:
         pid, wo, order = '', '', {}
-    sites = {normalized_address(m['address']): m for m in PORT_SITE.finditer(request)}
+    # An incomplete column extraction must never substitute a contact's
+    # signature for the work site. Only use current, pre-signature prose.
+    prose = re.split(r'(?im)^[ \t]*(?:\. *\||-{3,}\||(?:\*{0,2})?(?:Graycliff Enterpris|'
+                     r'office(?: address)?\s*:|respectfully\b|(?:best |kind )?regards\b|thanks\b|thank you\b))',
+                     request, maxsplit=1)[0]
+    sites = {normalized_address(m['address']): m for m in PORT_SITE.finditer(prose)
+             if not re.match(r'\s*(?:office|tel|phone|mobile)\s*:',prose[m.end():],re.I)}
     if len(sites) > 1:
         raise ValueError('The current assignment names multiple sites. Check which site should be dispatched.')
     typed_site = next(iter(sites.values()), None)
@@ -1078,6 +1084,17 @@ def forwarded_port_dispatch(message, attachments, documents):
     kind=category_for_subject(request)
     if kind=='CRQ':
         return None
+    # A matching repair packet may carry the loss of service only in the
+    # immediately forwarded dispatch, under a generic "Job" subject.
+    if len(headers)>1 and re.search(r'@(?:spectrum|charter)\.com\b',headers[1][1],re.I):
+        prior = source[headers[1].end():headers[2].start() if len(headers)>2 else len(source)]
+        title = LIGHT_FORWARD_SUBJECT_LINE.search(prior)
+        if (title and LIGHT_FORWARD_PREFIX.sub('',title[1].strip()).casefold() == 'job'
+                and re.search(r'\bthis port fixed on the OTE in order to restore services?\b',prior,re.I)
+                and assignments.assignment_allowed('',prior)
+                and not any(port_site_identity(m) not in {identity,map_site[0]} for m in PORT_SITE.finditer(prior))
+                and all(m[1].upper()==node for m in PORT_NODE.finditer(prior))):
+            kind = 'Outage'
     return {'pid':'','wo':'','address':address,'city':city,'market':market,
             'ntp_due':'','type':kind,
             'subject':subject,'body':source,'incident_id':'','_body_dispatch':True,
@@ -1380,6 +1397,14 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
         prior_packet = assignments.prior_cutover(message, documents)
         if prior_packet:
             return prior_packet
+    if allow_verified_regular and not printed.get('crq_id'):
+        if category == 'Standard' and not printed and not ntp:
+            if subdivision := evidence.subdivision_order(message, attachments, documents):
+                return subdivision
+        from intake_order_evidence import issued_order
+        order = issued_order(message, attachments, documents, category)
+        if order:
+            return order
     if not ntp and allow_verified_regular and not printed.get('crq_id'):
         order = assignments.work_order(message, attachments, documents, pid[1] if pid else '',
                                       email_site[1] if email_site else '', category)
@@ -1457,6 +1482,11 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
     address = re.search(r'\b('+formats.STREET+r')(?![A-Za-z])',subject,re.I)
     if address and not parsed.address:
         parsed.address = address.group(1).strip()
+    if pid and not ntp_location and not printed.get('address') and not printed.get('pid') and not outage:
+        tower = assignments.tower_site(message, documents)
+        if tower:
+            parsed.address, parsed.city = tower
+            ntp_location = True
     appointment = formats.appointment(body) if crq else {}
     calendar_site = forwarded_crq_appointment(subject, body) if crq and not parsed.address and not appointment.get('address') else {}
     if calendar_site:
@@ -1531,6 +1561,8 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
     if parsed.city.lower() in {'orangeburg','barnwell','blair','summerton','edgefield'}:
         parsed.market = 'Columbia'
     if parsed.city.lower() in formats.EXTRA_CITIES:parsed.market=formats.EXTRA_CITIES[parsed.city.lower()]
+    if ntp_location and parsed.city.casefold() in ('wedgefield','olanta'):
+        parsed.market = 'Florence'
     # For unmapped towns, an explicit Graycliff dispatch list is area evidence.
     # Keep known-city routing authoritative; ambiguous lists never select an area.
     if not parsed.market and parsed.address and parsed.city:
@@ -1547,6 +1579,13 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
         confirmed_site = evidence.charter_project_site(subject, documents, cities)
         if confirmed_site and not parsed.address:
             parsed.address = re.sub(r'^\s*'+re.escape(parsed.prism)+r'\s+', '', subject).strip()
+        elif not confirmed_site and not parsed.address and not printed and not parsed.city and allow_verified_regular:
+            route = assignments.route_audit(message, attachments, documents, cities)
+            if route:
+                parsed.address, parsed.market = route
+                return dict(pid=parsed.prism, wo='', address=parsed.address, city='', market=parsed.market,
+                            ntp_due='', type=category, verified_work_package=True, crq_id='', incident_id='',
+                            subject=subject, body=body)
     if confirmed_site:
         parsed.city = printed.get('city') or confirmed_site
         parsed.market = formats.EXTRA_CITIES.get(parsed.city.casefold()) or graph._market_for(parsed.city, '')
@@ -1727,7 +1766,21 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
         return {'_packets':packets}
     fillin = spectrum_market_fillin(message, attachments, documents)
     confirmed_scope = spectrum_scope(message, attachments, fillin=fillin or False, documents=documents)
+    # A scheduling follow-up can contain an order for a different project.
+    # Do not create or link the other site while processing an audit request.
+    audit = re.match(r'^\s*(\d{7,12})\s+',str(message.get('subject') or ''))
+    if audit and assignments.trusted(message) and re.search(
+            r'\bschedule\s+(?:a\s+)?CRQ\s+to\s+start\s+(?:the\s+)?(?:strand|case)\s+audits?\b',
+            ' '.join(assignments.current(message)[0].split()),re.I):
+        ids = {m[1] for _,text in documents for m in assignments.FORM_IDS.finditer(text)}
+        if ids - {audit[1]}:
+            raise ValueError('The attached order and requested audit identify different projects.')
     linked = thread_match(store,message)
+    if not linked and allow_body_dispatch and not fillin:
+        from intake_outage_evidence import forwarded_outage
+        if dispatch := forwarded_outage(message, attachments, documents):
+            dispatch['email_deadline'] = email_deadlines.completion_deadline(message, dispatch['body'])
+            return dispatch
     incident_target = None
     greenfield_target = None
     try:
@@ -2002,6 +2055,12 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                 raise ValueError('The issued order conflicts with an existing job identifier.')
     else:
         assignments.validate_new_light_forward(message, item)
+        if assignments.trusted(message) and (item.get('wo') or re.search(r'\bNTP\b',item['subject'],re.I)):
+            instruction, handoff = assignments.current(message)
+            if re.search(r'\b(?:you (?:have )?(?:already )?(?:done|completed)|'
+                         r'already (?:been )?(?:completed|spliced)|(?:work|job) was (?:done|completed))\b',
+                         ' '.join((instruction+' '+handoff).split()),re.I):
+                raise ValueError('Late paperwork for completed work requires an existing job.')
         if (assignments.trusted(message) and '_review_target' not in item
                 and not assignments.assignment_allowed(item['subject'], assignments.current(message)[0])):
             raise ValueError('Current message is not an active assignment. Check before opening a job.')

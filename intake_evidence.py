@@ -244,3 +244,56 @@ def greenfield_packet_city(project_id, attachments):
         return ''
     city, state = sites.pop()
     return city.title() if state == 'SC' else ''
+
+
+def subdivision_order(message, attachments, documents):
+    """Identify a site-wide splice using its named development, hub and node."""
+    import intake_assignment as assignments
+    subject = str(message.get('subject') or '')
+    header = re.fullmatch(r'\s*(?:FW|FWD):\s*(?:\[EXTERNAL\]\s*)?(?:Fiber Verification For\s*:\s*)?'
+                          r'Work Order for ([A-Za-z][\w .-]{2,50}?) Sub(?:division)?\s+PID\s*#?\s*(\d{7,12})\s*',
+                          subject, re.I)
+    if not header or not assignments.trusted(message) or not assignments.job_mailbox(message):
+        return None
+    name, pid = header.groups()
+    direct, forwarded = assignments.current(message)
+    if (not forwarded or not assignments.assignment_allowed(subject, direct+' '+forwarded)
+            or not re.search(r'\bsplic(?:e|ed|ing)\b', direct, re.I) or not re.search(r'\bnode\b', direct, re.I)
+            or re.search(r'\b(?:pending|wait|once|if|not ready|CRQ|hold|stand by)\b', direct, re.I)
+            or any(assignments.FORM_IDS.search(text) for _,text in documents)):
+        return None
+    files = {a.get('name') or '':a for a in attachments if not a.get('isInline')}
+    packages = {m[1] for f in files if (m:=re.search(
+        r'(?:^|_)(\d{7,12})_FINAL[_ ](?:RE)?DESIGN[_ ]FIBER(?: \(\d+\))?\.zip$', f, re.I))}
+    books = [a for f,a in files.items() if f.casefold().endswith('.xlsx')]
+    if packages != {pid} or len(books) != 1:
+        return None
+    decoded = graph.attachment_bytes(books[0])
+    if not decoded or len(decoded[2]) > 5000000:
+        return None
+    try:
+        with zipfile.ZipFile(io.BytesIO(decoded[2])) as book:
+            info = _first_sheet_cells(book)
+    except (zipfile.BadZipFile, ET.ParseError, IndexError, TypeError, ValueError, OSError, RuntimeError, NotImplementedError, zlib.error):
+        return None
+    if (info.get('A1') != 'FIBER REQUEST FORM' or info.get('A8') != 'Business Name:'
+            or normalized(info.get('B8','')) != normalized(name) or info.get('A17') != 'Hub'
+            or info.get('B6','') not in ('',pid)):
+        return None
+    hub = re.fullmatch(r'([A-Za-z ]+?)\s+[A-Z]{4}SC[A-Z0-9]{2,5}', info.get('B17',''))
+    if not hub or not assignments.market(hub[1]):
+        return None
+    nodes = set()
+    for filename, text in documents:
+        if filename not in files or not re.search(r'\bmatrix\.pdf$', filename, re.I):
+            continue
+        match = re.match(r'(\d[A-Z]\d{2,3}E)\b', filename, re.I)
+        if not match or not re.search(r'\b'+re.escape(match[1])+r'(?![A-Z0-9])', text, re.I):
+            return None
+        nodes.add(match[1].upper())
+    if len(nodes) != 1:
+        return None
+    address = name+' Subdivision '+nodes.pop()[:-1]
+    return dict(pid=pid, wo='', market=assignments.market(hub[1]), address=address, city='', type='Standard',
+                subject=subject, body=graph._plain_text(message['body']['content']), ntp_due='', incident_id='',
+                verified_work_package=True, crq_id='')

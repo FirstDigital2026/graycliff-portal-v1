@@ -374,3 +374,74 @@ def paired_design(message, attachments, documents, supplied_site):
                 city=city,market=market(city),ntp_due='',type='CRQ' if printed.get('crq_id') else 'Standard',
                 subject=subject,body=graph._plain_text((message.get('body') or {}).get('content','')),
                 printed_identifiers=printed,crq_id=printed.get('crq_id',''),incident_id='',verified_work_package=True)
+
+
+def route_audit(message, attachments, documents, cities):
+    """Resolve a named route using the survey plans, not a house from the route."""
+    import operations_intake as op
+    if not trusted(message) or not job_mailbox(message) or getattr(documents, 'unavailable', 0):
+        return None
+    subject = str(message.get('subject') or '').strip()
+    route = r"([A-Za-z][A-Za-z .'-]{3,45}?)\s+(Road|Rd|Street|St|Lane|Ln|Drive|Dr|Highway|Hwy)"
+    title = re.fullmatch(r'(?:PID\s*[:#]?\s*)?(\d{7,12})\s+'+route, subject, re.I)
+    if not title or not assignment_allowed(subject, current(message)[0]):
+        return None
+    def compact(s):
+        return re.sub('[^a-z]', '', s.casefold())
+    def agrees(name):
+        a, b = compact(title[2]), compact(name)
+        # Only an exact match or one adjacent transposition, independently
+        # repeated on both plans and in their file names.
+        return a == b or (len(a) >= 6 and len(a) == len(b) and any(
+            a[:i]+a[i:i+2][::-1]+a[i+2:] == b for i in range(len(a)-1)))
+    files = {a.get('name') for a in attachments if not a.get('isInline')}
+    roles, streets, offices = set(), set(), set()
+    for filename, text in documents:
+        label = re.fullmatch(r"([A-Za-z .'-]+?)\s+(before fiber|(?:strand|stand|case) audit)(?: \(exported\))?\.pdf",
+                             filename, re.I)
+        if filename not in files or not label or not agrees(label[1]):
+            return None
+        if not re.search(r'(?im)^FIBER TERMINATION POINTS\b', text):
+            return None
+        found = {m.group().strip() for m in re.finditer('^'+route+r'[ \t]*$', text, re.I|re.M)
+                 if compact(m[1]) == compact(label[1]) and agrees(m[1])
+                 and op.normalized_address(m[2]) == op.normalized_address(title[3])}
+        if len(found) != 1:
+            return None
+        streets.update(found)
+        roles.add('fiber' if label[2].lower() == 'before fiber' else 'audit')
+        # A service office selects only a market. It is not a mailing city.
+        tags = re.findall(r'(?im)^FE\d+\s+\d[A-Z]SC-([A-Z]+)\s', text)
+        areas = {market(tag) for tag in tags if tag.casefold() in cities and market(tag)}
+        if len(areas) != 1:
+            return None
+        offices.update(areas)
+    if len(roles) != 2 or len(streets) != 1 or len(offices) != 1:
+        return None
+    return next(iter(streets)), next(iter(offices))
+
+
+def tower_site(message, documents):
+    """A tower NTP names the actual site. The plan can include other houses."""
+    if not trusted(message):
+        return None
+    subject = message.get('subject') or ''
+    if not re.search(r'\bNTP\s*&\s*COP\b',subject,re.I):
+        return None
+    sites = set()
+    for filename, text in documents:
+        if not re.search(r'\bCHARTER[ _]+COP[ _]+NTP\b',filename,re.I):
+            continue
+        site = re.search(r'(?im)^\s*Site Name:\s*([A-Z0-9-]+)\b',text)
+        street = re.search(r'(?im)^[ \t]*Street:[ \t]+([^\n]+?)\.?[ \t]{2,}Latitude:',text)
+        city = re.search(r'(?im)^[ \t]*City:[ \t]+([A-Z .-]+?)[ \t]{2,}Longitude:',text)
+        if not site or not street or not city or not re.search(r'(?im)^\s*State:\s*SC\b',text):
+            return None
+        if not re.search(r'\b'+re.escape(site[1])+r'\b',subject,re.I):
+            return None
+        if not re.fullmatch(formats.STREET,street[1],re.I):
+            return None
+        sites.add((street[1],city[1].strip().title()))
+    if len(sites)>1:
+        raise ValueError('Tower notices name different work sites.')
+    return next(iter(sites),None)
