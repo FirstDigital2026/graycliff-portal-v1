@@ -6,6 +6,7 @@ import operations_intake as intake
 import intake_formats as formats
 import intake_evidence as evidence
 import intake_assignment as assignments
+from intake_instructions import is_instruction
 
 PATH = '/api/portal/intake-review'
 STATES = {'Needs review', 'Import failed', 'Received'}
@@ -101,6 +102,8 @@ def _review_identifiers(item, message, *, suggest=False, linking=False):
 
 def suggested_review_fields(message, attachments, role):
     """Prefill evidence found in the source while leaving unknown fields editable."""
+    if is_instruction(message):
+        return {}
     try:
         item = intake.parse(message, attachments, allow_body_dispatch=False)
     except ValueError as exc:
@@ -230,6 +233,8 @@ def _handle(store, db, payload):
         return result
     if payload.get('action') != 'resolve':
         raise ValueError('Unknown review action.')
+    if is_instruction(message):
+        raise ValueError('Confirm the affected job separately, apply the instruction there and mark the message no job needed.')
     item = reviewed_item(payload, message)
     expected = str(payload.get('target', ''))
     with db() as c:
@@ -295,6 +300,9 @@ def _handle(store, db, payload):
     attachments = store.list_row_attachments(intake.AREA[area.title()],int(rid))
     if not any(a.get('name') in intake.review_source_names(key) for a in attachments):
         raise ValueError('Original email retention could not be confirmed. Review the saved job before retrying.')
+    if recovered and payload['role']=='office':
+        from intake_receipt import recover_waiting
+        stats['acknowledgment'] = recover_waiting(store,db,token,jobkey,key)
     file_followup = stats.get('attachment_followup', '')
     if file_followup:
         intake.write(store, intake.AREA[area.title()], {

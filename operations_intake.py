@@ -1782,6 +1782,8 @@ def reviewed_cutover_match(store, message):
 
 
 def message_item(store, message, attachments, *, allow_body_dispatch=True, allow_verified_regular=True, morning_light_retry_detail=''):
+    from intake_instructions import require_office_review
+    require_office_review(store, message)
     documents = graph._candidate_document_texts(attachments)
     from intake_packets import plan_packets
     packets = plan_packets(store, message, attachments, documents, allow_new=allow_body_dispatch)
@@ -1911,6 +1913,9 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
              not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch') or item.get('_verified_work_order')))):
         item = assignments.direct_dispatch(message, attachments, documents, confirmed_scope) or item
     if linked:
+        from intake_coverage import funding_evidence
+        if not item.get('_ntp_confirmed') and funding_evidence(message, linked, documents, attachments):
+            item['_funding_evidence'] = True
         item.update(retained_printed_identifiers(linked[3], item))
         if allow_body_dispatch and allow_verified_regular and not fillin:
             import intake_escalation
@@ -2036,19 +2041,8 @@ def create_job_once(store, sid, values, key, db):
 
 
 def assign_on_call(store, market, values):
-    """Use the same rotation for a new outage and an unclaimed escalation."""
-    from zoneinfo import ZoneInfo
-    today = datetime.now(ZoneInfo('America/New_York')).strftime('%Y-%m-%dT%H:%M')
-    roster = [s for s in store.list_sheets() if s['name']=='Graycliff On Call Rotation']
-    if len(roster)!=1:
-        return
-    schedule = store.get_sheet(roster[0]['id'],force=True)
-    active = [v for row in schedule.get('rows',[]) if (v:=vals(schedule,row)).get('Area')==market
-              and str(v.get('Start Date',''))<=today<str(v.get('End Date',''))
-              and v.get('Email') and v.get('Not On Call')!='Yes']
-    if len(active)==1:
-        values.update({'Portal Claimed By':active[0]['Email'],'Assigned Technician':active[0].get('Technician',''),
-                       'Portal Assigned At':now(),'Status':'Assigned'})
+    from intake_coverage import assign_on_call as assign
+    return assign(store, market, values)
 
 
 def save_job_row(store, message, item, key, state, db, retry_db=None):
@@ -2058,6 +2052,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     pending = bool(item.get('_pending_order'))
     escalation = item.get('_outage_reply')
     item.pop('_alert_source',None)
+    item.pop('_office_action',None)
     if escalation:
         import intake_escalation
         if (not linked or escalation != (linked[1], linked[2]['id'], linked[3].get('Portal Intake Key'))
@@ -2124,6 +2119,10 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             raise ValueError('A matching job changed while you were reviewing. Refresh and select the matching job before saving.')
     if found:
         market,sid,row,old = found
+        from intake_coverage import release_notice
+        issue = release_notice(message, old, item, same_thread=bool(linked))
+        if issue:
+            item['_office_action'] = issue
         if item.get('_ntp_confirmed') and old.get('Portal Work Order') and str(old['Portal Work Order']) != item.get('wo'):
             raise ValueError('The issued order conflicts with an existing job identifier.')
         if not linked:
@@ -2187,7 +2186,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         values['Portal Incident ID'] = 'EV-'+hashlib.sha256(key.encode()).hexdigest()[:12].upper()
         if (not any(old.get(k) for k in ('Portal Claimed By','Assigned Technician','Portal Assigned At'))
                 and str(old.get('Status') or '').strip().lower() not in ('assigned','in progress')):
-            assign_on_call(store,market,values)
+            item['_office_action'] = assign_on_call(store,market,values)
             if values.get('Portal Claimed By'):
                 item['_alert_source'] = escalation[2]
     if escalation or not row or not old.get('Portal Job Type'):
@@ -2251,7 +2250,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                                    'Awaiting written release from Graycliff before scheduling or dispatch.',
                                'Notes':'On hold. '+item['_pending_reason']+'\n'+values['Notes']})
             if jobtype=='Outage' and not item.get('_defer_on_call'):
-                assign_on_call(store,market,values)
+                item['_office_action'] = assign_on_call(store,market,values)
             row = create_job_once(store, sid, values, key, db if (
                 db is not None and retry_db is None and '_review_target' not in item and not message.get('_separate_packet')) else None)
             state['_saved_job_key'] = market.lower()+':'+str(row['id'])
@@ -2809,8 +2808,12 @@ def intake_alert_detail(db, token, key, message, detail, *, regular=False, job_k
     if not re.fullmatch(r'[^@\s]+@(?:graycliffent|charter|spectrum)\.com', origin):
         return detail
     subject = str(message.get('subject') or '')
-    if re.match(r'^\s*(?:\[EXTERNAL\]\s*)*(?:RE:|Automatic reply:|Out of office:)', subject, re.I):
+    if re.match(r'^\s*(?:\[EXTERNAL\]\s*)*(?:Automatic reply:|Out of office:)', subject, re.I):
         return detail
+    if re.match(r'^\s*(?:\[EXTERNAL\]\s*)*RE:', subject, re.I):
+        from intake_instructions import is_instruction
+        if not is_instruction(message) and not detail.startswith('Failed while') and not job_key:
+            return detail
     try:
         from intake_alerts import notify
         alert = notify(db, token, key, subject, detail, regular=regular, job_key=job_key)
@@ -2819,13 +2822,14 @@ def intake_alert_detail(db, token, key, message, detail, *, regular=False, job_k
     return detail + (' Office alert: '+alert+'.' if alert else '')
 
 
-def run(store, db):
+def run(store, db, *, monitor_intake=False):
     # Three historical services use this repository. Only one may consume Inbox.
     if os.getenv('RENDER_SERVICE_ID','') != 'srv-d9p0jflbedkc73ds5tn0':
         return {'ok':True,'configured':False,'message':'Mailbox processing is owned by the original graycliff service.'}
     if not GUARD.acquire(blocking=False):
         return {'ok':True,'message':'Intake already running.'}
-    sid = None
+    sid = token = None
+    stats = {'created':0,'updated':0,'failed':0,'ignored':0,'replies':0}
     try:
         sid = ledger_id(store)
         token = graph.access_token()
@@ -2837,7 +2841,6 @@ def run(store, db):
         if os.getenv('GRAYCLIFF_RECEIPT_RECOVERY','').strip():
             from intake_receipt import run_configured_recovery
             run_configured_recovery(store,db,token,ledger)
-        stats = {'created':0,'updated':0,'failed':0,'ignored':0,'replies':0}
         for row in ledger.get('rows', []):
             try:
                 reconcile_confirmed_import(store, sid, vals(ledger, row))
@@ -2847,7 +2850,11 @@ def run(store, db):
             seed_imported_threads(store,token,imported,db)
         except Exception:
             stats['threadBackfillDeferred'] = 1
-        messages = graph.list_recent_messages(token, top=40, all_pages=True)
+        incoming = graph.list_recent_messages(token, top=40, all_pages=True)
+        messages = [m for m in incoming if isinstance(m,dict) and isinstance(m.get('id'),str) and m['id'].strip()]
+        if len(messages) != len(incoming):
+            stats['malformedMessages'] = len(incoming) - len(messages)
+            stats['failed'] += stats['malformedMessages']
         # Retry recognition holds after parser improvements. Never discard the
         # held source, and never replay an uncertain portal save automatically.
         ledger=store.get_sheet(sid,force=True)
@@ -2965,6 +2972,8 @@ def run(store, db):
                     if prior and prior['state']=='Saving job':
                         # A process restart can leave a claim even when the failed
                         # ledger write never landed. Never start a second POST.
+                        stats['interruptedSaves'] = stats.get('interruptedSaves',0) + 1
+                        stats['failed'] += 1
                         if key in held_states or record_intake_state(store, sid, key, stats, State='Import failed',
                                 Subject=message.get('subject',''), **{'Received At':message.get('receivedDateTime','')},
                                 Detail='A previous creation was interrupted. Check the existing job and original email before retrying.'):
@@ -2972,6 +2981,7 @@ def run(store, db):
                         continue
                     # An interrupted office save can still be in Inbox if a mailbox move failed.
                     if claimed_for_review:
+                        stats['reviewClaims'] = stats.get('reviewClaims',0) + 1
                         continue
                     held = held_states.get(key)
                     if held and key not in retry_keys and (held.get('Job Key') or
@@ -3100,9 +3110,19 @@ def run(store, db):
                     if not reply_job and not item.get('_pending_order') and key not in scope_recovery_keys:
                         try:
                             phone = notify_import_assignment(store,jobkey,item.get('_alert_source') or key)
-                            if phone:detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
+                            if phone:
+                                detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
+                                if str(phone.get('state','')).upper() not in ('ACCEPTED','SUPERSEDED','SENT','VERIFIED_SENT'):
+                                    item['_office_action'] = ' '.join(filter(None,[item.get('_office_action'),
+                                        'Phone delivery needs confirmation. Contact the technician.']))
                         except Exception:
-                            detail+=' Phone alert could not be confirmed.'
+                            item['_office_action'] = ' '.join(filter(None,[item.get('_office_action'),
+                                'Phone alert could not be confirmed. Confirm dispatch.']))
+                    if not reply_job and item.get('_office_action'):
+                        detail += ' Office action: ' + item['_office_action']
+                        if monitor_intake:
+                            from intake_monitor import report
+                            report(db,token,stats,'action:'+key,message.get('subject'),item['_office_action'],jobkey)
                     if record_intake_state(store,sid,key,stats,State='Imported',Detail=detail,**{'Job Key':jobkey}):
                         move_intake_message(token, message['id'], imported, stats)
                 except ValueError as exc:
@@ -3144,8 +3164,14 @@ def run(store, db):
                     if record_intake_state(store,sid,key,stats,Subject=message.get('subject',''),State='Import failed',Detail=detail,**fields):
                         move_intake_message(token, message['id'], failed, stats)
                     stats['failed'] += 1
+            except Exception:
+                # An unreadable receipt or interrupted office claim must not
+                # prevent the next independent message from being processed.
+                stats['failed'] += 1
+                stats['intakeCheckErrors'] = stats.get('intakeCheckErrors',0) + 1
             finally:
                 stats.pop('_saved_job_key', None)
+                stats.pop('acknowledgment', None)
                 guard.release()
         # Refresh comparisons after new sends, even on an otherwise empty inbox.
         try:
@@ -3154,12 +3180,18 @@ def run(store, db):
             stats['legacyFolderCleanupDeferred'] = 1
         from billing_recaps import sync_sheet as sync_recap_sheet
         sync_recap_sheet(store,db)
+        if monitor_intake:
+            from intake_monitor import reconcile
+            reconcile(store,db,token,sid,stats)
         audit(store,sid,'SYSTEM',Subject='Graycliff mailbox connection',State='Connected',Detail='Inbox checked. '+json.dumps({'regularFallback':True,**stats}))
         from financial_workflow import monitor
         monitor(db,True)
         return {'ok':True,'configured':True,**stats,'message':'Mailbox intake checked the operational area sheets.'}
     except Exception:
         from financial_workflow import monitor
+        if monitor_intake:
+            from intake_monitor import interrupted
+            interrupted(db,token,stats)
         monitor(db,False,'Automatic inbox check failed. Retained originals and pending emails are preserved.')
         if sid:
             try:

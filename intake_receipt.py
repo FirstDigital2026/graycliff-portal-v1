@@ -21,11 +21,48 @@ def draft(jobkey,title,route):
     import hashlib
     return {'subject':subject,'to':route['to'],'cc':route['cc'],'parent':route['messageId'],'references':list(dict.fromkeys(route.get('references',[])+[route['messageId']]))[-30:],'text':text,'html':body,'eventId':'receipt-'+hashlib.sha256(jobkey.encode()).hexdigest(),'title':title,'jobKey':jobkey}
 
-def finish(store,db,token,jobkey,key,*,expected_route=None,separate=False):
+def _active(area, values):
+    import operations_intake as intake
+    status = str(values.get('Status') or '').strip().lower()
+    return (not intake.closed_job(area.title(),values)
+            and not re.search(r'\b(?:on hold|held|closed|declined|withdrawn|invoiced|resolved|removed)\b',status)
+            and str(values.get('Done') or '').lower() not in ('true','yes','1'))
+
+
+def _recovery_route(store,token,sid,rid,key,values,separate):
+    """Check the retained MIME identity, then resolve that same copy and no other."""
+    import operations_intake as intake
+    files = [a for a in store.list_row_attachments(sid,int(rid))
+             if a.get('name') in intake.review_source_names(key)]
+    if len(files)!=1:
+        raise ValueError('A unique original assignment is required for recovery.')
+    attachment = files[0]
+    saved = store.download_attachment(sid,attachment['id'])
+    class Retained:
+        def list_row_attachments(self,*args):
+            return files
+        def download_attachment(self,*args):
+            return saved
+    source = mail.routing_source(Retained(),sid,attachment)
+    mid = source.get('messageId')
+    if not mid:
+        raise ValueError('Original assignment identity is missing.')
+    expected = hashlib.sha256(mid.encode()).hexdigest()
+    if separate:
+        pid,wo = values.get('Portal Project ID'),values.get('Portal Work Order')
+        if not pid or not wo:
+            raise ValueError('A split receipt requires its original order identifiers.')
+        expected = hashlib.sha256(f'{expected}:{pid}:{wo}'.encode()).hexdigest()
+    if expected!=key:
+        raise ValueError('Original assignment does not match this receipt.')
+    return mail.resolve_thread(Retained(),token,{'sheetId':sid,'rowId':rid})
+
+
+def finish(store,db,token,jobkey,key,*,expected_route=None,separate=False,recovery=False):
     initialize(db)
     with db() as c:row=c.execute('SELECT * FROM intake_receipts WHERE job_key=?',(jobkey,)).fetchone()
     if not row or row['message_key']!=key:return None
-    if row['state'] not in ('WAITING_SOURCE',):return row['state']
+    if row['state']!='WAITING_SOURCE' or (recovery and row['draft'] is not None):return row['state']
     try:
         mail.initialize(db)
         with db() as c:policy=c.execute("SELECT value FROM mail_bridge_meta WHERE key='live_after'").fetchone()
@@ -37,25 +74,36 @@ def finish(store,db,token,jobkey,key,*,expected_route=None,separate=False):
         sheet=store.get_sheet(sid,force=True);record=next((r for r in sheet['rows'] if str(r['id'])==rid),None)
         if not record:raise ValueError('New job no longer exists.')
         values=intake.vals(sheet,record)
-        from intake_tracking import office_hold
-        if office_hold(values):
-            raise ValueError('A job on office hold cannot be acknowledged.')
+        if not _active(area,values):
+            raise ValueError('A held or closed job cannot be acknowledged.')
         if values.get('Portal Intake Key')!=key:raise ValueError('Receipt source does not identify this new job.')
         class SourceStore:
             def list_row_attachments(self,sheet_id,row_id):
                 return [a for a in store.list_row_attachments(sheet_id,row_id) if a.get('name') in intake.review_source_names(key)]
             def download_attachment(self,*args):return store.download_attachment(*args)
-        route=mail.resolve_thread(SourceStore(),token,{'sheetId':sid,'rowId':rid})
+        route=(_recovery_route(store,token,sid,rid,key,values,separate) if recovery else
+               mail.resolve_thread(SourceStore(),token,{'sheetId':sid,'rowId':rid}))
         if expected_route is not None and route != expected_route:
             raise ValueError('Receipt routing changed after approval.')
         message=draft(jobkey,str(values.get('Task Name','')),route)
         if separate:
             message.update(subject='Job received - '+message['title'],parent='',references=[])
+        # A local serialization failure is safe for office retry. Only claim
+        # transport once we have the complete message ready for Microsoft.
+        payload=base64.b64encode(mail.mime_message(message))
+        if recovery:
+            # A hold, transfer or closure can occur while fetching the MIME.
+            refreshed=store.get_sheet(sid,force=True)
+            latest=[intake.vals(refreshed,r) for r in refreshed['rows'] if str(r['id'])==rid]
+            if (len(latest)!=1 or not _active(area,latest[0])
+                    or any(latest[0].get(field)!=values.get(field) for field in
+                           ('Portal Intake Key','Task Name','Portal Project ID','Portal Work Order'))):
+                raise ValueError('Job changed while verifying acknowledgment recovery.')
         with db() as c:
-            changed=c.execute("UPDATE intake_receipts SET state='DISPATCHING',draft=?,detail='Receipt claimed before transport.' WHERE job_key=? AND state='WAITING_SOURCE'",(json.dumps(message),jobkey)).rowcount
+            changed=c.execute("UPDATE intake_receipts SET state='DISPATCHING',draft=?,detail='Receipt claimed before transport.' WHERE job_key=? AND message_key=? AND state='WAITING_SOURCE'",(json.dumps(message),jobkey,key)).rowcount
         if changed!=1:return 'ALREADY_CLAIMED'
         try:
-            graph._request('POST',graph.GRAPH_ROOT+'/users/'+urllib.parse.quote(mail.SENDER,safe='')+'/sendMail',token=token,body=base64.b64encode(mail.mime_message(message)),headers={'Content-Type':'text/plain'})
+            graph._request('POST',graph.GRAPH_ROOT+'/users/'+urllib.parse.quote(mail.SENDER,safe='')+'/sendMail',token=token,body=payload,headers={'Content-Type':'text/plain'})
         except Exception as exc:
             # These HTTP responses explicitly rejected the request. A timeout or
             # server error might have followed acceptance and is never retried.
@@ -63,13 +111,14 @@ def finish(store,db,token,jobkey,key,*,expected_route=None,separate=False):
             rejected = isinstance(failure,HTTPError) and failure.code in (400,401,403,404,413,415,422,429)
             state, detail = ('REJECTED',f'Microsoft rejected the acknowledgment (HTTP {failure.code}).') if rejected else (
                 'UNCERTAIN','Provider outcome uncertain. Check Sent Items before taking further action.')
-            with db() as c:c.execute('UPDATE intake_receipts SET state=?,detail=? WHERE job_key=?',(state,detail,jobkey))
+            with db() as c:c.execute("UPDATE intake_receipts SET state=?,detail=? WHERE job_key=? AND state='DISPATCHING'",(state,detail,jobkey))
             return state
-        with db() as c:c.execute("UPDATE intake_receipts SET state='ACCEPTED',detail='Receipt accepted by Microsoft; delivery not confirmed.' WHERE job_key=?",(jobkey,))
+        with db() as c:c.execute("UPDATE intake_receipts SET state='ACCEPTED',detail='Receipt accepted by Microsoft; delivery not confirmed.' WHERE job_key=? AND state='DISPATCHING'",(jobkey,))
         return 'ACCEPTED'
     except Exception:
-        with db() as c:c.execute("UPDATE intake_receipts SET state='NEEDS_REVIEW',detail='Original-thread receipt needs review. Job import remains saved; no recipients guessed.' WHERE job_key=? AND state='WAITING_SOURCE'",(jobkey,))
-        return 'NEEDS_REVIEW'
+        with db() as c:
+            c.execute("UPDATE intake_receipts SET state='NEEDS_REVIEW',detail='Original-thread receipt needs review. Job import remains saved; no recipients guessed.' WHERE job_key=? AND message_key=? AND state='WAITING_SOURCE'",(jobkey,key))
+            return c.execute('SELECT state FROM intake_receipts WHERE job_key=?',(jobkey,)).fetchone()[0]
 
 
 RECOVERY_CONFIG = 'GRAYCLIFF_RECEIPT_RECOVERY'
@@ -109,7 +158,7 @@ def receipt_in_sent(token, jobkey):
     mid = '<fdgc-'+event+'@firstdigitalsc.com>'
     query = urllib.parse.urlencode({
         '$filter':"internetMessageId eq '"+mid+"'",
-        '$select':'internetMessageId',
+        '$select':'internetMessageId,isDraft',
         '$top':'2',
     })
     result = graph._request('GET', graph.GRAPH_ROOT+'/users/'+urllib.parse.quote(mail.SENDER,safe='')+
@@ -117,9 +166,83 @@ def receipt_in_sent(token, jobkey):
     if not isinstance(result, dict) or not isinstance(result.get('value'), list):
         raise ValueError('Sent Items lookup was not confirmed.')
     hits = result['value']
-    if any(hit.get('internetMessageId') != mid for hit in hits):
+    if (len(hits)>1 or result.get('@odata.nextLink') or any(not isinstance(hit,dict)
+            or hit.get('internetMessageId')!=mid or hit.get('isDraft') for hit in hits)):
         raise ValueError('Sent Items lookup returned an unexpected result.')
     return bool(hits)
+
+
+_SENT_DETAIL = 'The exact acknowledgment is present in Outlook Sent Items.'
+
+
+def _verify_sent(db,token,row):
+    if not receipt_in_sent(token,row['job_key']):
+        return False
+    with db() as connection:
+        return connection.execute("""UPDATE intake_receipts SET state='VERIFIED_SENT',detail=?
+            WHERE job_key=? AND message_key=?""",
+            (_SENT_DETAIL,row['job_key'],row['message_key'])).rowcount==1
+
+
+def recover_waiting(store,db,token,jobkey,key):
+    """An office save resumed after file recovery. Never create a reservation."""
+    initialize(db)
+    with db() as c:
+        row=c.execute('SELECT * FROM intake_receipts WHERE job_key=? AND message_key=?',
+                      (jobkey,key)).fetchone()
+    if not row:
+        return None
+    if row['state']!='WAITING_SOURCE' or row['draft'] is not None:
+        return row['state']
+    try:
+        if _verify_sent(db,token,row):
+            return 'VERIFIED_SENT'
+    except Exception:
+        # Do not block the completed job save or send if lookup is unavailable.
+        return 'WAITING_SOURCE'
+    return finish(store,db,token,jobkey,key,recovery=True)
+
+
+def reconcile_recent(db,token,*,limit=10):
+    """Read-only Outlook checks for recent receipts. Never retry a send here."""
+    initialize(db)
+    now=datetime.now(timezone.utc)
+    limit=max(0,min(int(limit),10))
+    window=((now-timedelta(hours=24)).isoformat(),(now-timedelta(minutes=5)).isoformat())
+    # Rotate the oldest checks first so a few stubborn failures can't hide
+    # later ones. The transport grace period also avoids reporting live saves.
+    with db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS intake_receipt_checks
+                  (job_key TEXT PRIMARY KEY, checked_at TEXT NOT NULL, checked_state TEXT NOT NULL, detail TEXT NOT NULL)""")
+        c.execute('DELETE FROM intake_receipt_checks WHERE checked_at<?',(window[0],))
+        rows=c.execute("""SELECT r.job_key,r.message_key,r.state,r.detail,r.created_at
+            FROM intake_receipts r LEFT JOIN intake_receipt_checks v
+              ON r.job_key=v.job_key AND r.state=v.checked_state
+            WHERE r.created_at BETWEEN ? AND ? AND r.state IN ('ACCEPTED','DISPATCHING','UNCERTAIN')
+              AND (v.checked_at IS NULL OR v.checked_at<=?)
+            ORDER BY v.checked_at,r.created_at,r.job_key LIMIT ?""",
+            (*window,window[1],limit)).fetchall()
+    for row in rows:
+        try:
+            if _verify_sent(db,token,row):
+                continue
+            detail='No exact acknowledgment found in Sent Items. Verify before taking further action.'
+        except Exception:
+            detail='Sent Items could not be checked. Delivery remains unconfirmed.'
+        with db() as c:
+            c.execute('INSERT OR REPLACE INTO intake_receipt_checks VALUES (?,?,?,?)',
+                      (row['job_key'],now.isoformat(),row['state'],detail))
+    # Check budget and cooldown apply to Outlook reads only. A warning stays
+    # visible between polls until it clears or leaves the recent window.
+    with db() as c:
+        issues=c.execute("""SELECT r.job_key,r.message_key,r.state,
+                  COALESCE(v.detail,r.detail,'Check the acknowledgment in the office portal.') AS detail
+            FROM intake_receipts r LEFT JOIN intake_receipt_checks v
+              ON r.job_key=v.job_key AND r.state=v.checked_state
+            WHERE r.created_at BETWEEN ? AND ? AND r.state!='VERIFIED_SENT'
+              AND (r.state!='ACCEPTED' OR (r.created_at<=? AND v.job_key IS NOT NULL))
+            ORDER BY r.created_at,r.job_key""",(*window,(now-timedelta(minutes=15)).isoformat())).fetchall()
+    return [dict(row) for row in issues]
 
 
 def office_status(store, db, jobkey, action='status'):
@@ -130,18 +253,15 @@ def office_status(store, db, jobkey, action='status'):
     if not row:
         return {'state':'NOT_RECORDED','detail':'No automatic acknowledgment is recorded for this job.','canRetry':False}
     state, detail = row['state'], row['detail'] or ''
-    can_retry = state == 'REJECTED' or (state == 'NEEDS_REVIEW' and not row['draft'])
+    can_retry = state == 'REJECTED' or (state in ('WAITING_SOURCE','NEEDS_REVIEW') and row['draft'] is None)
     if action == 'status' or state == 'VERIFIED_SENT':
         return {'state':state,'detail':detail,'canRetry':can_retry}
     token = graph.access_token()
-    if receipt_in_sent(token,jobkey):
-        detail = 'The exact acknowledgment is present in Outlook Sent Items.'
-        with db() as connection:
-            connection.execute("UPDATE intake_receipts SET state='VERIFIED_SENT',detail=? WHERE job_key=?",(detail,jobkey))
-        return {'state':'VERIFIED_SENT','detail':detail,'canRetry':False}
+    if _verify_sent(db,token,row):
+        return {'state':'VERIFIED_SENT','detail':_SENT_DETAIL,'canRetry':False}
     if action == 'reconcile':
         return {'state':state,'detail':detail+' No exact acknowledgment was found in Sent Items.','canRetry':can_retry}
-    if not can_retry:
+    if action!='retry' or not can_retry:
         raise ValueError('Retry requires a confirmed rejection or an acknowledgment that never reached Microsoft.')
     import operations_intake as intake
     ledger = store.get_sheet(intake.ledger_id(store),force=True)
@@ -152,12 +272,12 @@ def office_status(store, db, jobkey, action='status'):
     if not intake.retained_import(store,key,jobkey):
         raise ValueError('The original assignment could not be confirmed on this job.')
     with db() as connection:
-        claimed = connection.execute("UPDATE intake_receipts SET state='WAITING_SOURCE',detail=? WHERE job_key=? AND message_key=? AND state=?",
+        claimed = connection.execute("UPDATE intake_receipts SET state='WAITING_SOURCE',draft=NULL,detail=? WHERE job_key=? AND message_key=? AND state=?",
                                      ('Office requested a verified retry.', jobkey,key,state)).rowcount
     if not claimed:
         return office_status(store,db,jobkey)
     separate = str(matches[0].get('Detail') or '').startswith('Work order saved separately from the source email ')
-    finish(store,db,token,jobkey,key,separate=separate)
+    finish(store,db,token,jobkey,key,separate=separate,recovery=True)
     return office_status(store,db,jobkey)
 
 
@@ -195,9 +315,8 @@ def recover_selected(store, db, token, ledger, raw):
         rows = [r for r in sheet['rows'] if str(r['id']) == rid]
         if len(rows) != 1 or intake.vals(sheet,rows[0]).get('Portal Intake Key') != key:
             raise ValueError('An approved job no longer identifies the same original source.')
-        from intake_tracking import office_hold
-        if office_hold(intake.vals(sheet,rows[0])):
-            raise ValueError('A job on office hold cannot be acknowledged.')
+        if not _active(area,intake.vals(sheet,rows[0])):
+            raise ValueError('A held or closed job cannot be acknowledged.')
         attachments = [a for a in store.list_row_attachments(sid,int(rid))
                        if a.get('name') in intake.review_source_names(key)]
         if len(attachments) != 1:
