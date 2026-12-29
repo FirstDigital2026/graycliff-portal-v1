@@ -56,6 +56,14 @@ class PacketTests(unittest.TestCase):
         self.assertEqual(self.message['conversationId'], 'shared')
         self.assertIsNone(packets.plan_packets(self.store, self.message, [], self.docs[:1], allow_new=True))
 
+    def test_split_labels_match_the_same_forms_as_single_order_intake(self):
+        for label in ('Work Order No.:','Work Order Number:', 'Work Order:'):
+            with self.subTest(label=label):
+                self.docs[0] = ('a.pdf','Spectrum\nPRISM ID: 7999991\n'+label+' 3999991\n901 First Rd\nFlorence, SC 29501')
+                plans = self.plan()
+                self.assertEqual([(item['pid'],item['wo']) for _,item,_ in plans],
+                                 [('7999991','3999991'),('7999992','3999992')])
+
     def test_signature_only_email_lists_both_jobs_in_subject(self):
         self.message['subject'] = '7999991 901 First Rd. 7999992 902 Second St'
         self.message['body'] = {'content':'Respectfully\nSignature\nImportant: For intended recipient only.'}
@@ -70,6 +78,68 @@ class PacketTests(unittest.TestCase):
         self.message['subject'] = self.message['subject'].replace('901 First','999 Wrong')
         with self.assertRaisesRegex(ValueError,'different site'):
             self.plan()
+
+    def test_shared_subjects_preserve_scope_and_reject_unknown_third_order(self):
+        self.message['body'] = {'content': 'Regards,\nDispatch'}
+        for subject in ('Fw: PID 7999991 / PRISM 7999992', 'WO 3999991 + WO 3999992',
+                        '[EXTERNAL] Fw: 7999991 - 901 First Rd | 7999992 - 902 Second St',
+                        'Fwd: 7999991 & 7999992'):
+            with self.subTest(subject=subject):
+                self.message['subject'] = subject
+                self.assertEqual(len(self.plan()), 2)
+        for subject in ('PID 7999991, PID 7999992, PID 7999993', 'Two jobs WO 3999993',
+                        'No action needed on both jobs', 'Two jobs for SEGRA'):
+            with self.subTest(subject=subject), self.assertRaises(ValueError):
+                self.message['subject'] = subject
+                self.plan()
+
+    def test_identical_zip_member_names_must_match_their_own_bytes(self):
+        original = self.docs[:2]
+        self.docs[:2] = [('NTP.pdf', body) for _, body in original]
+        self.files = self.files[2:]
+        for n, body in enumerate(self.docs[:2], 1):
+            raw = io.BytesIO()
+            with zipfile.ZipFile(raw, 'w') as z:
+                z.writestr('NTP.pdf', body[1].encode())
+            self.files.insert(0, file(f'WO_399999{n}.zip', raw.getvalue()))
+        with patch.object(intake.graph, '_pdf_text', side_effect=lambda raw, **_: raw.decode()):
+            a, b = self.plan()
+            self.assertEqual([f['name'] for f in a[2]], ['WO_3999991.zip'])
+            self.assertEqual(b[2][0]['name'], 'WO_3999992.zip')
+            self.files[0]['name'] = 'WO_3999991.zip'
+            with self.assertRaisesRegex(ValueError, 'file or ZIP'):
+                self.plan()
+
+    def test_unmatched_ancillary_evidence_kept_in_original_with_office_alert(self):
+        self.files += [file('reference diagram.pdf', b'no text'),
+                       dict(file('site photograph.jpg', b'image'), contentType='image/jpeg')]
+        plans = self.plan()
+        for _, item, files in plans:
+            self.assertIn('reference diagram.pdf', item['_document_followup'])
+            self.assertIn('site photograph.jpg', item['_document_followup'])
+            self.assertNotIn('site photograph.jpg', [f['name'] for f in files])
+        with patch.object(intake, 'save_message', side_effect=['florence:100', 'columbia:200']), \
+                patch.object(intake, 'audit'), patch.object(intake.graph, 'move_message'), \
+                patch.object(intake, 'intake_alert_detail', return_value='office notified') as alert:
+            self._saver(plans)()
+            self.assertEqual(alert.call_count, 1)
+            self.assertIn('reference diagram.pdf', alert.call_args.args[-1])
+
+    def test_missing_second_location_preserves_first_and_names_unresolved_order(self):
+        self.docs[1] = ('b.pdf', self.docs[1][1].split('\n902')[0])
+        plans = self.plan()
+        self.assertEqual(len(plans), 1)
+        with patch.object(intake, 'save_message', return_value='florence:100') as save, \
+                patch.object(intake, 'audit') as audit, patch.object(intake.graph, 'move_message') as move, \
+                patch.object(intake.graph, 'ensure_mail_folder', return_value='review'), \
+                patch.object(intake, 'intake_alert_detail', side_effect=lambda *args: args[-1]):
+            self._saver(plans)()
+            self.assertEqual(save.call_count, 1)
+            self.assertEqual(save.call_args.args[3]['pid'], '7999991')
+            self.assertEqual(audit.call_args.kwargs['State'], 'Needs review')
+            self.assertIn('7999992', audit.call_args.kwargs['Detail'])
+            self.assertIn('3999992', audit.call_args.kwargs['Detail'])
+            self.assertEqual(move.call_args.args[-1], 'review')
 
     def test_unknown_attachment_mixed_zip_or_shared_node_never_split(self):
         self.files.append(file('which.pdf', b'unlabeled'))
@@ -165,3 +235,31 @@ class PacketTests(unittest.TestCase):
                 save()
             move.assert_not_called()
             self.assertEqual(write.call_count, 2)
+
+    def test_ledger_timeout_does_not_abort_sibling_or_repeat_either_job(self):
+        save = self._saver(self.plan())
+        with patch.object(intake, 'save_message', side_effect=['florence:100', 'columbia:200']) as write, \
+                patch.object(intake, 'retained_import', return_value=True), \
+                patch.object(intake, 'audit', side_effect=[TimeoutError, None, None, None]) as audit, \
+                patch.object(intake.graph, 'move_message') as move:
+            save()
+            move.assert_not_called()
+            self.assertEqual(write.call_count, 2)
+            save()
+            self.assertEqual(write.call_count, 2)
+            self.assertEqual([call.kwargs['Job Key'] for call in audit.call_args_list],
+                             ['florence:100', 'columbia:200', 'florence:100', ''])
+            self.assertEqual(move.call_count, 1)
+
+    def test_interruption_after_confirmed_first_save_only_retries_missing_ledger_and_sibling(self):
+        save = self._saver(self.plan())
+        with patch.object(intake, 'save_message', side_effect=['florence:100', 'columbia:200']) as write, \
+                patch.object(intake, 'retained_import', return_value=True), \
+                patch.object(intake, 'audit', side_effect=[SystemExit, None, None, None]), \
+                patch.object(intake.graph, 'move_message') as move:
+            with self.assertRaises(SystemExit):
+                save()
+            move.assert_not_called()
+            save()
+            self.assertEqual([call.args[3]['pid'] for call in write.call_args_list], ['7999991','7999992'])
+            self.assertEqual(move.call_count, 1)

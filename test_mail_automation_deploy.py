@@ -25,7 +25,12 @@ class Store:
 store=Store();route=m.resolve_thread(store,'fake',event);assert route['to']==['dispatch@example.com','office@firstdigitalsc.com'];assert route['cc']==['coord@example.com']
 d=m.draft_event(event,route);assert d['subject']=='Re: Test original outage';assert 'Splicing underway.' in d['text'];assert 'graycliff/spectrum field operations' not in d['text'].lower()
 assert 'Test Tech' not in d['text'] and 'Test Tech' not in d['html'];assert 'First Digital Operations' in d['html'];message=BytesParser(policy=policy.default).parsebytes(m.mime_message(d));assert message['In-Reply-To']=='<original@example.com>';assert message['From'].addresses[0].addr_spec==m.SENDER;assert str(message['Auto-Submitted'])=='auto-generated'
-assert m.eligible(event);assert not m.eligible({**event,'committed':False});assert not m.eligible({**event,'status':'Today'})
+assert m.eligible(event);assert not m.eligible({**event,'committed':False})
+today={**event,'status':'Today'}
+assert m.eligible(today) and 'Scheduled for today' in m.draft_event(today,route)['text']
+for kind in ('Standard','Project','CRQ'):
+ assert not m.eligible({**today,'job':{**today['job'],'type':kind}})
+assert not m.eligible({**today,'committed':False})
 complete=m.draft_event({**event,'status':'Field complete'},route);assert complete['text'].startswith('Hands off — job complete\n');assert 'Splicing underway.' in complete['text'];assert 'billing preparation' in complete['text'];assert m.eligible({**event,'job':{'type':'Standard'},'status':'Field complete'})
 try:
  m.draft_event({**event,'job':{**event['job'],'type':'CRQ'},'status':'Field complete'},route)
@@ -65,9 +70,13 @@ except m.ThreadReview:pass
 os.environ['RENDER_SERVICE_ID']=m.OWNER_SERVICE
 reports=[]
 def bridge(store,method,path,payload=None,after=None):
- if method=='POST':reports.append(payload);return {'ok':True}
- return {'events':[event]}
-m.bridge=bridge;m.resolve_thread=lambda *args:route;m.graph.access_token=lambda:'fake-token'
+ assert method=='POST'
+ if path=='/fdgc/v1/events':
+  assert payload['after'] in (0,1)
+  return {'events':[event],'maxSeq':1}
+ assert path=='/fdgc/v1/report'
+ reports.append(payload);return {'ok':True}
+m.bridge=bridge;m.resolve_field_thread=lambda *args:route;m.graph.access_token=lambda:'fake-token'
 transports=[]
 m.graph._request=lambda *args,**kwargs:transports.append((args,kwargs))
 m.prepare(store,db);m.prepare(store,db)
@@ -104,15 +113,20 @@ try:
  except RuntimeError:pass
  assert len(transports)==1
  with db() as c:c.execute("UPDATE mail_event_outbox SET state='READY',approved_at=?",(m.now(),))
- def fail(*args,**kwargs):raise TimeoutError('simulated')
+ attempts=[]
+ def fail(*args,**kwargs):
+  attempts.append(1)
+  raise TimeoutError('simulated')
  m.graph._request=fail
  try:m.dispatch(db,event['eventId'],store)
  except TimeoutError:pass
  with db() as c:assert c.execute('SELECT state FROM mail_event_outbox').fetchone()[0]=='UNCERTAIN'
- with db() as c:
-  c.execute("UPDATE mail_event_outbox SET state='NEW'")
-  c.execute("INSERT OR REPLACE INTO mail_bridge_meta VALUES('live_after','2000-01-01T00:00:00+00:00')")
+ # A redelivered event cannot release an uncertain send. Leave the durable
+ # outcome intact and assert the transport is never invoked a second time.
  m.prepare(store,db)
+ try:m.dispatch(db,event['eventId'],store);raise AssertionError('uncertain draft resent')
+ except RuntimeError:pass
+ assert len(attempts)==1
  with db() as c:assert c.execute('SELECT state FROM mail_event_outbox').fetchone()[0]=='UNCERTAIN'
 finally:m.SEND_ARMED=False
 for f in (scratch/'graycliff-backups').glob('*'):f.unlink()

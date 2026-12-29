@@ -1,6 +1,6 @@
 import io,json,sqlite3,uuid,unittest
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from unittest.mock import patch,MagicMock
 import billing_recaps as r
 
@@ -75,8 +75,44 @@ class RecapTests(unittest.TestCase):
             self.assertEqual(parsed['totalCents'],sum(x['amountCents'] for x in parsed['records']));checked+=1
         self.assertGreater(checked,5)
     def test_intake_does_not_create_operational_job(self):
-        import operations_intake
-        source=Path(operations_intake.__file__).read_text(encoding='utf8');self.assertLess(source.index('if is_recap(message,attachments):'),source.index('item = message_item(store,message,attachments)'))
+        import operations_intake as intake
+        # Exercise the mailbox, including the real recap detector. A PID and
+        # service address must not let recap mail fall through into dispatch.
+        source={'id':'fictional-recap','internetMessageId':'<recap@example.test>',
+                'subject':'PID 7999991 120 Example Rd, Florence SC',
+                'body':{'content':'Spectrum billing recap'},
+                'from':{'emailAddress':{'address':'billing@graycliffent.com'}},
+                'receivedDateTime':'2026-11-15T15:00:00Z'}
+        # Payroll recaps take the earlier private-finance path. An ordinary
+        # billing recap must also stop before job parsing.
+        files=[{'name':'Fictional Billing Recap.pdf','contentType':'application/pdf'}]
+        store=MagicMock()
+        store.get_sheet.return_value={'columns':[], 'rows':[]}
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict('os.environ',{'RENDER_SERVICE_ID':'srv-d9p0jflbedkc73ds5tn0',
+                                                       'GRAYCLIFF_RECEIPT_RECOVERY':''}))
+            for name,result in [('ledger_id',1),('seed_imported_threads',None),('clean_legacy_mail_folders',None),
+                                ('audit',None)]:
+                stack.enter_context(patch.object(intake,name,return_value=result))
+            for name,result in [('access_token','fixture'),('list_recent_messages',[source]),('list_attachments',files)]:
+                stack.enter_context(patch.object(intake.graph,name,return_value=result))
+            stack.enter_context(patch.object(intake.graph,'ensure_mail_folder',side_effect=lambda token,name:name))
+            stack.enter_context(patch.object(intake.urllib.request,'urlopen'))
+            stack.enter_context(patch.object(r,'sync_sheet'))
+            ingest=stack.enter_context(patch.object(r,'ingest',return_value={'state':'Recap reconciled','detail':'Matched'}))
+            move=stack.enter_context(patch.object(intake.graph,'move_message'))
+            recognize=stack.enter_context(patch.object(intake,'message_item'))
+            save=stack.enter_context(patch.object(intake,'save_message'))
+            notify=stack.enter_context(patch.object(intake,'notify_import_assignment'))
+            stats=intake.run(store,self.db)
+        self.assertTrue(stats['ok'],stats)
+        self.assertEqual([stats[k] for k in ('recaps','created','updated','failed')],[1,0,0,0])
+        ingest.assert_called_once()
+        self.assertEqual(ingest.call_args.args[2:4],(source,files))
+        move.assert_called_once_with('fixture',source['id'],'Imported')
+        recognize.assert_not_called()
+        save.assert_not_called()
+        notify.assert_not_called()
     def test_forward_ingest_duplicate_retains_source_once_and_never_sends(self):
         import base64,graph_import,operations_intake
         message={'subject':'FW: First Digital Billing Recap','receivedDateTime':'2026-10-27T18:00:00Z','from':{'emailAddress':{'address':'thomas@firstdigitalsc.com'}}}

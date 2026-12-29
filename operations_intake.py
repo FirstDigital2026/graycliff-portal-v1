@@ -149,7 +149,7 @@ class IncompleteIntakeEvidence(Exception):
 # Known Spectrum logo image from the electronically generated Spectrum work-order
 # template. This identifies artwork; it is not an authentication credential.
 SPECTRUM_WORK_ORDER_LOGO = '9e39471d191fb62cae1444a49d8de42af400ea092587c2922683960760b6fc4c'
-SPECTRUM_FORM_IDS = re.compile(r'(?im)^ *PRISM[ \t]+ID[ \t]*:[ \t]*(\d{7,12})[ \t]+Work[ \t]+Order[ \t]*#[ \t]*:[ \t]*(\d{6,12})\b')
+SPECTRUM_FORM_IDS = assignments.FORM_IDS
 
 
 def spectrum_branded_order(message, attachments, documents):
@@ -612,13 +612,15 @@ def body_dispatch(message, attachments=(), documents=()):
     # rather than another Outlook forwarded header.
     request = re.split(r'(?im)^[ \t]*(?:>|-{2,}\s*(?:Original|Forwarded) message|\* \* \*|On .+ wrote:)',
                        request, maxsplit=1)[0]
+    if downed_cable:
+        request = formats.without_future_conditions(request)
     if BODY_DISPATCH_STOP.search(request):
         return None
     normalized_request = re.sub(r'\s+', ' ', request).strip()
     printed = {}
     if downed_cable:
         site = cable_dispatch_site(request)
-        if not site or formats.resolved_incident(segments[0] + '\n' + request):
+        if not site or not assignments.assignment_allowed('', segments[0] + '\n' + request):
             return None
         address, city = site
         node = ''
@@ -730,6 +732,7 @@ def verified_regular_assignment(message, attachments, documents):
         return None
     request = incoming_request(message)
     if (re.match(r'^(?:\[EXTERNAL\]\s*)*RE:', subject.strip(), re.I)
+            or not assignments.assignment_allowed(subject, request)
             or BODY_DISPATCH_STOP.search(subject+'\n'+request)
             or formats.resolved_incident(request)
             or re.search(r'\b(?:invoice|billing|closeout|estimate|quote)\b', request, re.I)):
@@ -1167,7 +1170,7 @@ def forwarded_pid_light_dispatch(message, attachments, documents):
         raise ValueError('Forwarded light dispatch has conflicting service locations. Office review required.')
     if not hit['state'] and not related:
         return None
-    if BODY_DISPATCH_STOP.search(top+'\n'+request+'\n'+'\n'.join(related)) or formats.resolved_incident(source, ignore_future_conditions=True):
+    if not assignments.assignment_allowed('',top+'\n'+request+'\n'+'\n'.join(related)) or formats.resolved_incident(source, ignore_future_conditions=True):
         raise ValueError(LIGHT_RESOLUTION_HOLD)
     printed = evidence.printed_identifiers(documents, address, {'pid':pid}, attachments)
     if ((printed.get('address') and normalized_address(printed['address']) != street)
@@ -1425,7 +1428,7 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
         document_pid = re.search(r'PRISM\s+ID\s*:\s*(\d+)',text,re.I)
         if not document_pid or (pid and document_pid.group(1)!=pid.group(1)):
             continue
-        work_order = re.search(r'Work\s+Order\s*#?\s*:\s*(\d+)',text,re.I)
+        work_order = re.search(r'Work\s+Order\s*(?:#|No\.?|Number)?\s*:\s*(\d+)',text,re.I)
         city = re.search(r'\b([A-Za-z]+(?:[ \t]+[A-Za-z]+)?),[ \t]*SC[ \t]+\d{5}\b',text,re.I)
         if work_order:
             parsed.work_order = work_order.group(1)
@@ -1567,7 +1570,7 @@ def may_correct_typed_id(row, item, kind):
     """A matching map can correct an earlier typed value on its active email chain."""
     if not (item.get('printed_identifiers') or {}).get(kind):
         return False
-    if re.search(r'complete|billed|cancel', str(row.get('Status','')), re.I) or row.get('Portal Billing Status') == 'Submitted':
+    if re.search(r'\b(?:completed?|billed|cancel\w*)\b', str(row.get('Status','')), re.I) or row.get('Portal Billing Status') == 'Submitted':
         return False
     if kind == 'crq_id' and row.get('Portal Planned Date'):
         return False
@@ -1576,6 +1579,11 @@ def may_correct_typed_id(row, item, kind):
         return False
     return any(normalized_address(m.group()) == normalized_address(item.get('address',''))
                for m in re.finditer(formats.STREET, str(row.get('Task Name') or ''), re.I))
+
+
+def closed_job(market, fields):
+    return (market == 'History' or fields.get('Portal Billing Status') == 'Submitted'
+            or bool(re.search(r'\b(?:completed?|billed|cancel\w*)\b', str(fields.get('Status','')), re.I)))
 
 
 def locate(store, item, linked=None):
@@ -1609,6 +1617,13 @@ def locate(store, item, linked=None):
             address_pattern=r'(?<![a-z0-9])'+r'[\W_]*'.join(map(re.escape,address))+r'(?![a-z0-9])'
             address_exists = not item.get('calendar_road_only') and len(address)>7 and re.search(address_pattern,canonical_title)
             city_matches = not item['city'] or not v.get('City') or normalize(v['City']).startswith(normalize(item['city']))
+            # A newly issued, independent order at a formerly serviced site
+            # must not overwrite the old work. Both identifiers must be new.
+            if (address_exists and not same_thread and item.get('_ntp_confirmed')
+                    and item.get('pid') and item.get('wo') and v.get('Portal Project ID')
+                    and v.get('Portal Work Order') and not (match_pid or match_wo or match_crq or match_incident)
+                    and closed_job(market, v)):
+                continue
             if address_exists and not city_matches and not match_pid and not match_wo:
                 raise ValueError('This street address already exists with a different city. Review before creating a job.')
             match_address = address_exists and city_matches
@@ -1830,7 +1845,20 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
     item['email_deadline'] = email_deadlines.completion_deadline(message, item['body'])
     return item
 
+def original_before_write(token, message):
+    """Keep a Graph outage on the retryable side of the first job mutation."""
+    try:
+        raw = graph.get_message_mime(token, message['id'])
+    except Exception as exc:
+        raise IncompleteIntakeEvidence('Original email could not be retrieved.') from exc
+    if not isinstance(raw, bytes) or not raw:
+        raise IncompleteIntakeEvidence('Original email could not be retrieved.')
+    return raw
+
+
 def save_message(store, token, message, item, attachments, key, state, db=None, retry_db=None):
+    if (db is not None or retry_db is not None) and '_review_target' not in item and not message.get('_separate_packet'):
+        message = dict(message, _original_mime=original_before_write(token, message))
     with JOB_WRITE_GUARD:
         market, sid, row, jobtype, closed = save_job_row(store, message, item, key, state, db, retry_db)
     jobkey = market.lower()+':'+str(row['id'])
@@ -1839,7 +1867,15 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
         state['attachment_followup'] = capture_review_files(
             store, token, message, sid, row['id'], attachments, key, stream=item.get('_review_stream', False))
     else:
-        capture_email_files(store, token, message, sid, row['id'], attachments, key)
+        # A damaged ZIP or cloud reference does not undo a confirmed job.
+        # Only a verified retained original permits document follow-up.
+        try:
+            capture_email_files(store, token, message, sid, row['id'], attachments, key)
+        except SourceAttachmentIssue:
+            if message.get('_separate_packet') or not retained_import(store, key, jobkey):
+                raise
+            item['_source_followup'] = 'Original email retained. Check work files for a linked, missing or unreadable attachment.'
+            item['_document_followup'] = ' '.join(filter(None, [item.get('_document_followup'), item['_source_followup']]))
     if jobtype=='Project' and market!='History' and not closed:
         try:
             from mail_automation import bridge
@@ -1855,7 +1891,10 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
             sync_row(store,sid,row['id'])
             write(store,sid,{'Portal Field Document Review':item.get('_document_followup','')},row['id'])
         except Exception:
-            write(store,sid,{'Portal Field Document Review':'Field-document extraction needs office review. Original source files remain office-only.'},row['id'])
+            try:
+                write(store,sid,{'Portal Field Document Review':'Field-document extraction needs office review. Original source files remain office-only.'},row['id'])
+            except Exception:
+                item['_source_followup'] = 'Original email saved. Field document status could not be confirmed. Check attachments.'
     # The operational sheets intentionally use comments to mark work complete.
     # Preserve that existing workflow: an incoming email is source material,
     # not a field completion comment. Its full body and images are in the .eml
@@ -1883,6 +1922,28 @@ def retained_printed_identifiers(row, item):
     if updates.get('crq_id') and item.get('crq_id') and item['crq_id'] != updates['crq_id']:
         updates.update(planned_date='', work_shift='')
     return updates
+
+
+def create_job_once(store, sid, values, key, db):
+    """Claim first delivery before POST. A lost response permits only a read."""
+    if db is not None:
+        with db() as connection:
+            connection.execute('CREATE TABLE IF NOT EXISTS operations_mail (message_key TEXT PRIMARY KEY, job_key TEXT, state TEXT)')
+            inserted = connection.execute("INSERT OR IGNORE INTO operations_mail VALUES (?, '', 'Saving job')", (key,)).rowcount
+            if inserted != 1:
+                raise RuntimeError('A previous job creation attempt is already recorded.')
+    try:
+        return write(store, sid, values)
+    except Exception:
+        # This source was absent immediately before POST. Require a unique
+        # exact key and unchanged identity, never the street or a PID alone.
+        sheet = store.get_sheet(sid, force=True)
+        matches = [(row, fields) for row in sheet.get('rows', [])
+                   if (fields := vals(sheet, row)).get('Portal Intake Key') == key]
+        if len(matches) != 1 or any(str(matches[0][1].get(field) or '') != str(values.get(field) or '')
+                                    for field in ('Task Name', 'Portal Project ID', 'Portal Work Order', 'Portal Job Type')):
+            raise
+        return matches[0][0]
 
 
 def save_job_row(store, message, item, key, state, db, retry_db=None):
@@ -1930,13 +1991,17 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             raise ValueError('A matching job changed while you were reviewing. Refresh and select the matching job before saving.')
     if found:
         market,sid,row,old = found
-        if item.get('_ntp_confirmed'):
+        if item.get('_ntp_confirmed') and old.get('Portal Work Order') and str(old['Portal Work Order']) != item.get('wo'):
+            raise ValueError('The issued order conflicts with an existing job identifier.')
+        if not linked:
+            # Even an exact WO match must not replace another PID, or vice versa.
             old_pid = str(old.get('Portal Project ID') or '')
             old_wo = str(old.get('Portal Work Order') or '')
-            if ((old_pid and old_pid != item['pid'] and not may_correct_typed_id(old, item, 'pid'))
-                    or (old_wo and old_wo != item['wo'])):
+            if ((old_pid and item.get('pid') and old_pid != item['pid'])
+                    or (old_wo and item.get('wo') and old_wo != item['wo'])):
                 raise ValueError('The issued order conflicts with an existing job identifier.')
     else:
+        assignments.validate_new_light_forward(message, item)
         if (assignments.trusted(message) and '_review_target' not in item
                 and not assignments.assignment_allowed(item['subject'], assignments.current(message)[0])):
             raise ValueError('Current message is not an active assignment. Check before opening a job.')
@@ -1971,7 +2036,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         if row and linked and authority.get('pid') and may_correct_typed_id(old,item,'pid'):
             title = str(old.get('Task Name') or '')
             values['Task Name'] = re.sub(r'^\d{7,12}(?=\s*·)', authority['pid'], title, count=1)
-    closed = market=='History' or bool(old and (str(old.get('Portal Billing Status','')) == 'Submitted' or re.search(r'complete|billed',str(old.get('Status','')),re.I)))
+    closed = closed_job(market, old)
     map_site = (item.get('printed_identifiers') or {}).get('address')
     if linked and not closed and map_site and (authority.get('pid') == str(old.get('Portal Project ID') or '')
                                or authority.get('crq_id') == str(old.get('Portal CRQ ID') or '')):
@@ -2003,6 +2068,8 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         # Include the stable intake key in the creation itself for ambiguous failures.
         sheet = store.get_sheet(sid,force=True)
         prior = [r for r in sheet.get('rows',[]) if str(vals(sheet,r).get('Portal Intake Key','')) == key]
+        if len(prior)>1:
+            raise ValueError('Multiple jobs carry this exact email key. Check the existing jobs before linking.')
         if prior:
             row = prior[0]
         else:
@@ -2020,7 +2087,9 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                     active=[vals(schedule,r) for r in schedule.get('rows',[]) if vals(schedule,r).get('Area')==market and str(vals(schedule,r).get('Start Date',''))<=today<str(vals(schedule,r).get('End Date','')) and vals(schedule,r).get('Email') and vals(schedule,r).get('Not On Call')!='Yes']
                     if len(active)==1:
                         values.update({'Portal Claimed By':active[0].get('Email',''),'Assigned Technician':active[0].get('Technician',''),'Portal Assigned At':now(),'Status':'Assigned'})
-            row = write(store,sid,values)
+            row = create_job_once(store, sid, values, key, db if (
+                db is not None and retry_db is None and '_review_target' not in item and not message.get('_separate_packet')) else None)
+            state['_saved_job_key'] = market.lower()+':'+str(row['id'])
             state['created'] += 1
             if db is not None:
                 import intake_receipt
@@ -2208,7 +2277,7 @@ def capture_review_files(store, token, message, sid, row_id, attachments, key, s
 
 def capture_email_files(store,token,message,sid,row_id,attachments,key):
     names = {a['name'] for a in store.list_row_attachments(sid,row_id)}
-    raw = graph.get_message_mime(token,message['id'])
+    raw = message.get('_original_mime') or graph.get_message_mime(token,message['id'])
     if not raw:
         raise RuntimeError('Original email copy unavailable; intake requires review.')
     eml_name = 'Email-'+key[:20]+'.eml'
@@ -2521,24 +2590,31 @@ def spectrum_scope_recovery_keys(ledger):
 
 
 def save_intake_delivery(store, db, token, message, item, attachments, key, stats, recovered_replay):
-    # Retain the no-late-receipt rule except for a newly proven current urgent
-    # dispatch that was held solely for prospective completion language. The
-    # source retry is already bounded, deduplicated, and has no prior job key.
+    # A recent, verified first delivery delayed by a provider read failure
+    # still needs its receipt. Never release a historical backlog of mail.
     if recovered_replay:
-        if item.get('_verified_pid_light_dispatch') or item.get('_scheduled_cutover'):
+        if item.get('_fresh_read_retry') or item.get('_verified_pid_light_dispatch') or item.get('_scheduled_cutover'):
             return save_message(store, token, message, item, attachments, key, stats, db=db, retry_db=db)
         return save_message(store, token, message, item, attachments, key, stats, retry_db=db)
     return save_message(store, token, message, item, attachments, key, stats, db=db)
 
 
 def prewrite_retry_due(fields, checked_at):
-    if (fields.get('State') != 'Import failed' or fields.get('Job Key')
-            or not str(fields.get('Detail') or '').startswith('Failed while reading documents.')):
+    if fields.get('State') != 'Import failed' or fields.get('Job Key'):
         return False
+    detail = str(fields.get('Detail') or '')
+    if not detail.startswith(('Failed while reading documents.', 'Failed while recognizing job and area.')):
+        return False
+    # Only the read-only stages above can safely be replayed. Give a new
+    # request a fast retry, then back off while an attachment remains unreadable.
+    fresh = recent_source(fields.get('Received At'), checked_at, minutes=15)
+    return recognition_retry_due(fields, checked_at, delay_minutes=2 if fresh else 10)
+
+
+def recent_source(stamp, checked_at, *, minutes=120):
     try:
-        received = datetime.fromisoformat(str(fields.get('Received At')).replace('Z', '+00:00'))
-        checked = datetime.fromisoformat(str(fields.get('Last Checked')).replace('Z', '+00:00'))
-        return checked_at - timedelta(hours=72) <= received <= checked_at and checked <= checked_at - timedelta(minutes=10)
+        received = datetime.fromisoformat(str(stamp).replace('Z', '+00:00'))
+        return checked_at - timedelta(minutes=minutes) <= received <= checked_at
     except (ValueError, TypeError):
         return False
 
@@ -2621,7 +2697,7 @@ def run(store, db):
         # the area and CRQ for an older packet with the same project ID.
         current_location = {key for key,fields in holds.items() if not fields.get('Job Key')
                             and str(fields.get('Detail','')).startswith(LOCATION_HOLD)}
-        holds = {key: fields for key, fields in holds.items() if recognition_retry_due(
+        holds = {key: fields for key, fields in holds.items() if not fields.get('Job Key') and recognition_retry_due(
             fields, checked_at, delay_minutes=5 if key in current_location or key in light_retries or key in scope_recovery_keys
             and is_reply_subject(str(fields.get('Subject') or ''))
             and subject_key(fields['Subject']) in imported_subjects else 30)}
@@ -2640,7 +2716,12 @@ def run(store, db):
             retry_messages = []
             for held_key, message_id in candidates:
                 try:
-                    retry_messages.append(graph.get_message_details(token, message_id))
+                    candidate = graph.get_message_details(token, message_id)
+                    source_key = hashlib.sha256(str(candidate.get('internetMessageId') or candidate['id']).encode()).hexdigest()
+                    if source_key != held_key:
+                        stats['reviewRetryDeferred'] = stats.get('reviewRetryDeferred', 0) + 1
+                        continue
+                    retry_messages.append(candidate)
                 except Exception:
                     record_intake_state(store, sid, held_key, stats)
                     continue
@@ -2652,8 +2733,14 @@ def run(store, db):
             messages = list(reversed(retry_messages)) + messages
             if prewrite and all(message.get('receivedDateTime') for message in messages):
                 messages.sort(key=lambda message: message['receivedDateTime'], reverse=True)
+        attempted = set()
         for message in reversed(messages):
             key = hashlib.sha256(str(message.get('internetMessageId') or message['id']).encode()).hexdigest()
+            # The same source may appear in Inbox and the retry scan, or on
+            # overlapping Graph pages. Never retry a write within this pass.
+            if key in attempted:
+                continue
+            attempted.add(key)
             held_attachments = None
             if key in retry_keys:
                 # This is read-only and can be slow for large work packages.
@@ -2685,15 +2772,33 @@ def run(store, db):
                 private_commercial=False
                 stats.pop('_saved_job_key', None)
                 try:
-                    if prior and prior['state']=='Imported' and retained_import(store,key,prior['job_key']):
-                        if record_intake_state(store,sid,key,stats,State='Imported',Detail='Existing job and retained original email verified; duplicate review entry reconciled.',**{'Job Key':prior['job_key']}):
+                    saved_job = prior['job_key'] if prior and prior['state']=='Imported' else ''
+                    ledger_job = imported_sources.get(key, ('',''))[1]
+                    if saved_job or ledger_job:
+                        # A failed folder move must not erase the original receipt
+                        # or turn an already imported message into a new job.
+                        job = saved_job or ledger_job
+                        if (ledger_job and ledger_job != job) or not retained_import(store, key, job):
+                            stats['receiptCheckDeferred'] = stats.get('receiptCheckDeferred', 0) + 1
+                            continue
+                        if ledger_job or record_intake_state(store,sid,key,stats,State='Imported',Detail='Existing job and retained original email verified; duplicate review entry reconciled.',**{'Job Key':job}):
                             move_intake_message(token, message['id'], imported, stats)
+                        continue
+                    if prior and prior['state']=='Saving job':
+                        # A process restart can leave a claim even when the failed
+                        # ledger write never landed. Never start a second POST.
+                        if key in held_states or record_intake_state(store, sid, key, stats, State='Import failed',
+                                Subject=message.get('subject',''), **{'Received At':message.get('receivedDateTime','')},
+                                Detail='A previous creation was interrupted. Check the existing job and original email before retrying.'):
+                            move_intake_message(token, message['id'], failed, stats)
                         continue
                     # An interrupted office save can still be in Inbox if a mailbox move failed.
                     if claimed_for_review:
                         continue
                     held = held_states.get(key)
-                    if held and key not in retry_keys and not recognition_retry_due(held, checked_at):
+                    if held and key not in retry_keys and (held.get('Job Key') or
+                            (held['State']=='Import failed' and key not in prewrite) or
+                            (held['State']=='Needs review' and not recognition_retry_due(held, checked_at))):
                         # A Graph folder move can fail after the hold was saved.
                         # Retry moving the original without re-parsing it every poll.
                         move_intake_message(token, message['id'], review if held['State']=='Needs review' else failed, stats)
@@ -2733,7 +2838,7 @@ def run(store, db):
                         # Commercial sources never become operational job files or
                         # shared intake attachments. Failed/review copies stay put.
                         continue
-                    if key not in retry_keys:
+                    if key not in retry_keys and key not in prewrite:
                         if not record_intake_state(store,sid,key,stats,Subject=message.get('subject',''),**{'Received At':message.get('receivedDateTime',''),'State':'Received','Detail':'Processing email and documents.'}):
                             continue
                     from billing_recaps import candidate as is_recap, ingest as ingest_recap
@@ -2750,7 +2855,10 @@ def run(store, db):
                         continue
                     # New body-only dispatch support must not release historical holds or send late replies.
                     phase='recognizing job and area'
-                    parse_options = {'allow_body_dispatch': key not in retry_keys and key not in held_states}
+                    fresh_read = (key in prewrite and not prior and assignments.trusted(message)
+                                  and recent_source(prewrite[key].get('Received At'), checked_at)
+                                  and recent_source(message.get('receivedDateTime'), checked_at))
+                    parse_options = {'allow_body_dispatch': fresh_read or (key not in retry_keys and key not in held_states)}
                     if key in light_retries and key in retry_keys:
                         parse_options['morning_light_retry_detail'] = light_retries[key]['Detail'].split(' Office alert:',1)[0]
                     reply_job = ''
@@ -2765,13 +2873,21 @@ def run(store, db):
                         if not reply_job:
                             raise
                     if not reply_job and item.get('_packets'):
+                        # Freeze one source before any child claims a row and
+                        # reuse the same bytes for all the office originals.
+                        raw = original_before_write(token, message)
+                        for child, _, _ in item['_packets']:
+                            child['_original_mime'] = raw
+                        del raw, child
                         phase='saving job packets'
                         from intake_packets import save_packets
                         save_packets(store, db, token, sid, message, key, item['_packets'], stats, imported)
                         continue
                     phase='saving job and source files'
                     # Do not send late acknowledgments for recovered holds.
-                    recovered_replay = key in retry_keys or key in scope_recovery_keys or key in light_retries
+                    recovered_replay = key in retry_keys or key in prewrite or key in scope_recovery_keys or key in light_retries
+                    if fresh_read and not reply_job:
+                        item['_fresh_read_retry'] = True
                     if reply_job:
                         # A confirmed reply only adds correspondence to the existing row.
                         market, row_id = reply_job.split(':', 1)
@@ -2794,6 +2910,8 @@ def run(store, db):
                                                      detail+' Job type defaulted to Regular. Change it on the job if needed.', regular=True, job_key=jobkey)
                     if key in light_retries:
                         detail = 'Recovered after intake review. ' + detail
+                    if not reply_job and item.get('_source_followup'):
+                        detail = intake_alert_detail(db, token, key, message, detail+' '+item['_source_followup'], job_key=jobkey)
                     if not reply_job and stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
                     if not reply_job and key not in scope_recovery_keys:
                         try:
@@ -2810,7 +2928,8 @@ def run(store, db):
                         stats['failed']+=1
                         continue
                     partial_job = stats.get('_saved_job_key')
-                    fields = {'State':'Import failed' if partial_job else 'Needs review','Detail':str(exc)}
+                    fields = {'State':'Import failed' if partial_job else 'Needs review','Detail':str(exc),
+                              'Subject':message.get('subject',''), 'Received At':message.get('receivedDateTime','')}
                     if partial_job:
                         fields.update({'Job Key':partial_job, 'Detail':f'Failed while {phase}. {exc}'})
                     fields['Detail'] = intake_alert_detail(db, token, key, message, fields['Detail'])

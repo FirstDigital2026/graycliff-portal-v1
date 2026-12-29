@@ -48,15 +48,26 @@ class MemoryBoundsTests(unittest.TestCase):
             def __init__(self,**kw):self.kw=kw;self.jobs=[]
             def add_job(self,fn,*a,**kw):self.jobs.append((fn,kw))
             def start(self):pass
-        funcs=['sync_technician_contacts','sync_billing_queue','sync_mobile_field_sheets','import_graycliff_mailbox','process_graycliff_status_updates']
+        funcs=['expand_existing_job_zips','sync_technician_contacts','sync_billing_queue','sync_mobile_field_sheets','import_graycliff_mailbox','process_graycliff_status_updates']
         import os
         space={'scheduler':None,'os':os,'BackgroundScheduler':Scheduler,'ThreadPoolExecutor':lambda n:n,'background_job':runtime.background_job,'store':self.client(),**{n:(lambda:None) for n in funcs}}
         with patch.dict(os.environ,{'ENABLE_BACKGROUND_SYNC':'true'}):
             exec(compile(ast.Module(body=[fn],type_ignores=[]),'scheduler','exec'),space);space['start_scheduler']()
         sched=space['scheduler'];self.assertEqual(sched.kw['executors']['default'],1)
-        self.assertEqual(len(sched.jobs),5)
+        self.assertEqual(len(sched.jobs),len(funcs))
         self.assertTrue(all(hasattr(fn,'__wrapped__') for fn,_ in sched.jobs))
-        self.assertEqual(sched.jobs[3][1]['minutes'],1)
+        self.assertCountEqual([fn.__wrapped__ for fn,_ in sched.jobs], [space[name] for name in funcs])
+        jobs={options['id']:(fn.__wrapped__,options) for fn,options in sched.jobs}
+        self.assertEqual(len(jobs),len(funcs))
+        for job_id,callback,interval,value in [
+                ('graycliff_mailbox_import','import_graycliff_mailbox','minutes',1),
+                ('graycliff_job_zip_files','expand_existing_job_zips','minutes',1),
+                ('graycliff_status_email_backup','process_graycliff_status_updates','seconds',30)]:
+            fn,options=jobs[job_id]
+            self.assertIs(fn,space[callback])
+            self.assertEqual(options[interval],value)
+            self.assertEqual(options['max_instances'],1)
+            self.assertIs(options['coalesce'],True)
         self.assertGreaterEqual(sched.kw['job_defaults']['misfire_grace_time'],300)
 
 if __name__=='__main__':unittest.main()

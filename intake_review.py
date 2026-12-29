@@ -5,6 +5,7 @@ import graph_import as graph
 import operations_intake as intake
 import intake_formats as formats
 import intake_evidence as evidence
+import intake_assignment as assignments
 
 PATH = '/api/portal/intake-review'
 STATES = {'Needs review', 'Import failed', 'Received'}
@@ -42,12 +43,78 @@ def find_message(token, key, include_inbox=False):
         raise ValueError('Outlook returned an incomplete source listing. The email is still held. Refresh the queue and retry.')
     raise ValueError('This email is no longer in the review folders. Refresh the queue before continuing.')
 
+def _review_source(message):
+    """Do not treat an HTML quote without a From line as this sender's request."""
+    body = message.get('body') or {}
+    content = re.split(r'(?i)<blockquote\b|<div\b[^>]*\bclass=["\x27]gmail_quote\b',
+                       str(body.get('content') or ''),maxsplit=1)[0]
+    return dict(message,subject=str(message.get('subject') or ''),body=dict(body,content=content))
+
+
+def _current_pid(message, address):
+    """A label belongs to this site only when both occur in the current request."""
+    if not (address and assignments.trusted(message)):
+        return ''
+    subject = str(message.get('subject') or '')
+    if intake.is_reply_subject(subject):
+        return ''
+    direct, forwarded = assignments.current(_review_source(message))
+    if not assignments.job_mailbox(message):
+        forwarded = ''
+    current = '\n'.join((subject, direct, forwarded))
+    if not assignments.assignment_allowed(subject, direct+'\n'+forwarded) or intake.OTHER_CUSTOMER.search(current):
+        return ''
+    label = re.compile(r'\b(?:PID|PRISM)(?:[ \t]+(?:ID|Number|No\.?|for billing))?[ \t:#=-]*(\d{7,12})\b',re.I)
+    ids = set(label.findall(current))
+    if len(ids) != 1:
+        return ''
+    street = formats.STREET.replace('TRACE|TRCE', 'TRACE|TRCE|LOOP|LP|RUN|PL|PLACE|TRL|TRAIL|TER|TERRACE')
+    sites = {intake.normalized_address(m[0]) for m in re.finditer(r'\b'+street+r'\b',current,re.I)}
+    target = re.match(street+r'\b',address,re.I)
+    if not target or sites != {intake.normalized_address(target[0])}:
+        return ''
+    # A different job's forwarded PID must not fill a street in the cover note.
+    if forwarded and not label.search(subject+'\n'+direct) and not any(
+            intake.normalized_address(m[0]) in sites for m in re.finditer(r'\b'+street+r'\b',forwarded,re.I)):
+        return ''
+    return next(iter(ids))
+
+
+def _review_identifiers(item, message, *, suggest=False, linking=False):
+    """Discard address-number defaults before they can match an unrelated row."""
+    address = str(item.get('address') or '').strip()
+    house = re.match(r'^(?:#\s*)?(\d{1,6})(?=(?:[A-Za-z]|-\w+)?\s+\S)',address)
+    printed = item.get('printed_identifiers') or {}
+    for field in ('pid','wo'):
+        if printed.get(field):
+            item[field] = printed[field]
+            continue
+        value = str(item.get(field) or '').strip()
+        copied = bool(house and value.isdigit() and value.lstrip('0') == house[1].lstrip('0'))
+        if copied:
+            item[field] = ''
+        # A deliberately empty field on an office save stays empty. For links,
+        # empty values allow save_job_row to retain the existing identifiers.
+        if field == 'pid' and not linking and (copied or (suggest and not value)):
+            item[field] = _current_pid(message, address)
+
+
 def suggested_review_fields(message, attachments, role):
     """Prefill evidence found in the source while leaving unknown fields editable."""
     try:
         item = intake.parse(message, attachments, allow_body_dispatch=False)
-    except ValueError:
-        return {}
+    except ValueError as exc:
+        if str(exc) != intake.BODY_DISPATCH_FORMAT_HOLD:
+            return {}
+        try:
+            documents = graph._candidate_document_texts(attachments)
+            scope = intake.spectrum_scope(message,attachments,documents=documents)
+            item = assignments.direct_dispatch(_review_source(message),attachments,documents,scope)
+        except ValueError:
+            return {}
+        if not item:
+            return {}
+    _review_identifiers(item, message, suggest=True)
     suggested = {key: item[key] for key in ('address','city','market','type','pid','wo','ntp_due')
                  if item.get(key)}
     if item.get('type') == 'Project':
@@ -73,6 +140,7 @@ def reviewed_item(payload, message):
         date.fromisoformat(item['ntp_due'])
     item['subject'] = message.get('subject','')
     item['incident_id'] = formats.incident_id(item['subject'])
+    _review_identifiers(item, message, linking=bool(payload.get('target')))
     return item
 
 def handle(store, db, payload):
@@ -198,7 +266,7 @@ def _handle(store, db, payload):
             item.update(printed, printed_identifiers=printed)
             if printed.get('city'):
                 city = printed['city']
-                market = formats.EXTRA_CITIES.get(city.casefold()) or graph._market_for(city, '')
+                market = assignments.market(city)
                 if not market:
                     raise ValueError('The printed city is not mapped to a portal area. Check the job routing.')
                 item['market'] = market
