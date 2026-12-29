@@ -455,6 +455,32 @@ def _readiness(v,job,title,now,problems):
         detail+' Confirm completion or obtain a replacement window before dispatch. No dates or holds were changed.',job)
 
 
+def _operational_boards(store,db,stats):
+    """A missing sheet must not look like an empty board or a healthy poll."""
+    import operations_intake as op
+    boards = []
+    unavailable = []
+    for market, sid in op.AREA.items():
+        try:
+            sheet = store.get_sheet(sid,force=True)
+            if (not isinstance(sheet,dict) or not isinstance(sheet.get('rows'),list)
+                    or not isinstance(sheet.get('columns'),list)
+                    or ('id' in sheet and str(sheet['id'])!=str(sid))):
+                raise ValueError('Incomplete board response.')
+            boards.append((market,sid,sheet))
+        except Exception:
+            unavailable.append(market)
+    problems = {'board:'+market:('Job sheet unavailable: '+market,
+                'The '+market+' job sheet could not be read. Check Smartsheet access and Deleted Items. '
+                'Verify incoming work and crew dispatch in Outlook until the original sheet is available. '
+                'Check existing jobs before creating replacements.', '') for market in unavailable}
+    _conditions(db,'boards',problems)
+    if unavailable:
+        stats['unavailableBoards'] = unavailable
+        raise RuntimeError('Operational board unavailable.')
+    return boards
+
+
 def _boards(store,db,stats,since,now):
     import operations_intake as op
     jobs={}
@@ -463,8 +489,7 @@ def _boards(store,db,stats,since,now):
     released=[]
     with db() as c:
         tracked={job:(source,stamp) for job,source,stamp in c.execute('SELECT job,source,released FROM intake_held_sources')}
-    for market,sid in op.AREA.items():
-        sheet=store.get_sheet(sid,force=True)
+    for market,sid,sheet in _operational_boards(store,db,stats):
         for row in sheet['rows']:
             v=op.vals(sheet,row)
             job=market.lower()+':'+str(row['id'])
@@ -799,8 +824,13 @@ def reconcile(store,db,token,sid,stats,*,at=None):
             _service(db,'verification','One or more retained sources, archive links or technician identities could not be checked. Verify the affected jobs.'
                      if any(stats.get(k) for k in ('sourceCheckErrors','directoryUnavailable','historyUnavailable')) else '')
         except Exception as exc:
-            _failure(stats,step,exc)
-            _service(db,'verification','The independent mailbox, coverage or receipt check could not finish. Check the portal and mailbox.')
+            if stats.get('unavailableBoards'):
+                # A complete board read is required to retire any dispatch
+                # warning or claim a successful independent verification.
+                _failure(stats,'job sheets: '+', '.join(stats['unavailableBoards']),exc)
+            else:
+                _failure(stats,step,exc)
+                _service(db,'verification','The independent mailbox, coverage or receipt check could not finish. Check the portal and mailbox.')
         step='office notifications'
         _flush(db,token,stats,jobs=jobs)
     except Exception as exc:

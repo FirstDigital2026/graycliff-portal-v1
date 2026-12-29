@@ -62,6 +62,43 @@ class Monitor(unittest.TestCase):
         self.assertFalse(stats.get('watchErrors'),stats)
         return stats
 
+    def test_unavailable_board_named_once_and_rearmed_only_after_restoration(self):
+        self.sheets[1]=sheet(self.quiet)
+        missing={op.AREA['Florence']}
+        def reader(sid,force=True):
+            if sid in missing:
+                raise RuntimeError('Private provider diagnostic')
+            return self.sheets.get(sid,sheet())
+        self.store.get_sheet.side_effect=reader
+        for count in (1,1,1):
+            stats={}
+            watch.reconcile(self.store,self.db,'token',1,stats,at=self.now)
+            self.assertEqual(stats['unavailableBoards'],['Florence'])
+            self.assertEqual(stats['watchErrorStep'],'job sheets: Florence')
+            self.assertNotIn('watchChecked',stats)
+            self.assertEqual(len(self.messages),count)
+            self.assertIn('Florence',self.messages[0].get_content())
+            self.assertIn('Deleted Items',self.messages[0].get_content())
+            self.assertNotIn('Private provider',str(self.messages[0]))
+            self.assertEqual(str(self.messages[0]['To']),alerts.RECIPIENT)
+            self.assertFalse(self.messages[0]['Cc'] or self.messages[0]['Bcc'])
+        missing.clear()
+        self.assertIn('watchChecked',self.run_pass())
+        missing.add(op.AREA['Florence'])
+        watch.reconcile(self.store,self.db,'token',1,{},at=self.now)
+        self.assertEqual(len(self.messages),2)
+
+    def test_bad_board_cannot_clear_other_warnings_or_be_counted_as_empty(self):
+        self.sheets[1]=sheet(self.quiet)
+        watch._conditions(self.db,'assignment',{'dispatch:saved':('A','B','florence:8')})
+        for bad in ({},{'columns':[], 'rows':None},dict(sheet(),id=43)):
+            self.sheets[op.AREA['Columbia']]=bad
+            stats={}
+            watch.reconcile(self.store,self.db,'token',1,stats,at=self.now)
+            self.assertEqual(stats['unavailableBoards'],['Columbia'])
+            self.assertEqual(self.conn.execute("SELECT active FROM intake_conditions WHERE name='assignment/dispatch:saved'").fetchone()[0],1)
+        self.assertEqual(len(self.messages),1)
+
     def test_readiness_private_once_per_change_and_recurs_after_clear(self):
         sid=op.AREA['Florence']
         self.sheets[sid]=sheet(dict(self.job,**{'Portal Field Document Review':'Office note\n[Field files] Private file description'}))

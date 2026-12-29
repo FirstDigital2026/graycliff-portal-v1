@@ -83,6 +83,46 @@ class ReturnVisit(unittest.TestCase):
                 self.assertEqual(board.get_sheet(history),before)
                 assign.assert_called_once()
 
+    def test_open_order_gets_request_once_without_duplicate_or_reassignment(self):
+        for status in ('','Assigned','In progress'):
+            board=replay.SimulatedBoards()
+            sid=op.AREA['Florence']
+            prior={'Task Name':'7999834 · 42 Fictional Rd','City':'Hartsville','Status':status,
+                   'Portal Job Type':'Standard','Portal Project ID':'7999834','Portal Intake Key':'old',
+                   'Due Date':'2030-04-12','Portal Work Order':'1234567','Notes':'Original directions'}
+            if status:
+                prior['Assigned Technician']='Example'
+            op.write(board,sid,prior)
+            m=dict(message(),conversationId='new-return-chain')
+            with patch.object(op,'assign_on_call') as assign:
+                for _ in range(2):
+                    item=op.message_item(board,m,[])
+                    stats=dict(created=0,updated=0)
+                    op.save_job_row(board,m,item,'a'*64,stats,None)
+                    self.assertEqual((stats['created'],stats['updated']),(0,1))
+                    self.assertIn('Confirm a splicer',item['_office_action'])
+                    sheet=board.get_sheet(sid)
+                    self.assertEqual(len(sheet['rows']),1)
+                    v=op.vals(sheet,sheet['rows'][0])
+                    self.assertEqual(v['Notes'].count('No-light return requested'),1)
+                    self.assertTrue(v['Notes'].endswith('Original directions'))
+                    for k in prior.keys()-{'Notes'}:
+                        self.assertEqual(v.get(k,''),prior[k])
+                assign.assert_not_called()
+
+    def test_existing_hold_cancellation_or_mismatched_order_cannot_be_released(self):
+        for change in ({'Status':'On hold'},{'Status':'Canceled'},{'Portal Project ID':'1111111'},
+                       {'Portal Intake Key':''},{'Portal Job Type':'Project'}):
+            board=replay.SimulatedBoards()
+            sid=op.AREA['Florence']
+            op.write(board,sid,{'Task Name':'7999834 · 42 Fictional Rd','City':'Hartsville',
+                                'Portal Job Type':'Standard','Portal Project ID':'7999834','Portal Intake Key':'old',**change})
+            m=message()
+            before=deepcopy(board.get_sheet(sid))
+            with self.assertRaises(ValueError):
+                op.save_job_row(board,m,op.message_item(board,m,[]),'a'*64,dict(created=0,updated=0),None)
+            self.assertEqual(before,board.get_sheet(sid))
+
     def test_never_take_a_return_command_or_pid_from_old_mail(self):
         for m in (message(request='Please check the archive.',report=REQUEST+'\n'+REPORT),
                   dict(message(),subject='Re: '+TITLE),dict(message(),isDraft=True),
