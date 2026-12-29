@@ -112,3 +112,41 @@ def recognize(message,attachments,documents):
                 subject=subject,body=instructions,pid=pid,wo=printed.get('wo',''),printed_identifiers=printed,
                 crq_id='',incident_id='',type='Outage',ntp_due='',_body_dispatch=True,
                 _verified_pid_light_dispatch=True,_return_visit=True,_incident_check_body=instructions)
+
+
+def active_order(market,v,item):
+    """An explicit return against a still-open construction order stays on it."""
+    import operations_intake as op
+    import intake_receipt
+    if str(v.get('Status') or '').strip().casefold() in ('canceled','cancelled','declined','withdrawn'):
+        raise GuardReview('Confirm the withdrawn order before opening a return visit.')
+    if op.closed_job(market,v) or v.get('Date Completed') or str(v.get('Done')).casefold() in ('true','1','yes'):
+        return False
+    if (not intake_receipt._active(market.lower(),v) or str(v.get('Archived')).casefold() in ('true','1','yes')
+            or re.search(r'\b(?:hold|deleted|archived)\b',str(v.get('Status') or ''),re.I)
+            or v.get('Portal Hold Reason') or v.get('Portal Original Job Key')
+            or not item.get('pid') or str(v.get('Portal Project ID') or '')!=str(item['pid'])
+            or v.get('Portal Job Type')!='Standard' or not v.get('Portal Intake Key')
+            or (item.get('wo') and item['wo']!=str(v.get('Portal Work Order') or ''))):
+        raise GuardReview('Confirm the existing order before opening a return visit.')
+    return True
+
+
+def record_return(store,sid,row,old,item,message,key):
+    """Keep assignment, scheduling, construction documents and the original source intact."""
+    import operations_intake as op
+    sheet=store.get_sheet(sid,force=True)
+    matches=[op.vals(sheet,r) for r in sheet['rows'] if r['id']==row['id']]
+    if (matches!=[old] or not active_order(item['market'],old,item)
+            or not assignments.trusted(message) or not item.get('_verified_pid_light_dispatch')):
+        raise GuardReview('The existing order changed. Verify the return request.')
+    item['_office_action']='Urgent no-light return on an existing order. Confirm a splicer is responding now. No additional crew was dispatched.'
+    stamp='No-light return requested '+str(message.get('receivedDateTime') or '')+' ['+key[:16]+']'
+    notes=str(old.get('Notes') or '')
+    if stamp in notes:
+        return {}
+    summary=stamp+'\n'+str(item['body'])[:1100]+'\n\n'
+    if len((summary+notes).encode('utf-16-le'))>8000:
+        item['_office_action']+=' Notes are full. See the retained return email.'
+        return {}
+    return {'Notes':summary+notes}

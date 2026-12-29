@@ -1737,14 +1737,20 @@ def locate(store, item, linked=None):
                 raise GuardReview('This location already has a different CRQ. Review the maintenance event before linking.')
             existing_type = str(v.get('Portal Job Type') or ('CRQ' if re.search(r'\bCRQ',title+' '+str(v.get('Notes','')),re.I) else 'Standard'))
             if item.get('_return_visit') and (match_address or match_pid or match_wo):
-                # A verified return to restore service is not the construction order.
-                # Do not split a linked thread, overwrite an unrelated job or guess a PID.
+                # Keep an exact open order together. History stays immutable.
+                # A retry on an existing outage follows its own original thread.
                 if not (match_pid and match_address and v.get('City') and item.get('city')
                         and market in ('History',item['market']) and existing_type in ('Standard','Outage')):
                     raise GuardReview('The return visit conflicts with an existing project or site.')
                 if existing_type=='Standard':
-                    if same_thread or str(v.get('Status','')).casefold() in ('on hold','canceled','cancelled'):
-                        raise GuardReview('Confirm the existing order before opening a return visit.')
+                    if linked and not same_thread:
+                        continue
+                    from intake_return_visit import active_order
+                    if not active_order(market,v,item):
+                        if same_thread:
+                            raise GuardReview('The completed order is still on this thread. Check the return request.')
+                        continue
+                    found.append((market,sid,row,v))
                     continue
                 if not same_thread and closed_job(market,v):
                     raise GuardReview('A prior outage already exists for this return visit. Verify the new event.')
@@ -2374,7 +2380,10 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     if jobtype=='CRQ' and item.get('planned_date') and not closed and newer and not old.get('Portal Planning Audit') and not old.get('Portal Office Due Date'):
         values.update({'Portal Planned Date':item['planned_date'],'Due Date':item['planned_date'],'Portal Work Shift':item.get('work_shift') or old.get('Portal Work Shift') or 'Night'})
         ensure_columns(store,sid,['Portal Planned Date','Portal Work Shift'])
-    if row and not pending:
+    if row and item.get('_return_visit') and jobtype=='Standard':
+        from intake_return_visit import record_return
+        values = record_return(store,sid,row,old,item,message,key)
+    elif row and not pending:
         from intake_changes import apply_followup
         apply_followup(message,old,item,values,same_thread=bool(linked),closed=closed)
         if values.get('Status')=='On hold':
@@ -3466,8 +3475,13 @@ def run(store, db, *, monitor_intake=False):
             stats['recapSyncDeferred']=1
             print('Recap synchronization deferred:',type(exc).__name__,flush=True)
         _record_inbox_health(db,True,stats)
-        audit(store,sid,'SYSTEM',Subject='Graycliff mailbox connection',State='Connected',Detail='Inbox checked. '+json.dumps({'regularFallback':True,**stats}))
-        return {'ok':True,'configured':True,**stats,'message':'Mailbox intake checked the operational area sheets.'}
+        boards_missing = bool(stats.get('unavailableBoards'))
+        audit(store,sid,'SYSTEM',Subject='Graycliff mailbox connection',
+              State='Needs attention' if boards_missing else 'Connected',
+              Detail='Inbox checked. '+json.dumps({'regularFallback':True,**stats}))
+        return {'ok':not boards_missing,'configured':True,**stats,
+                'message':('Mailbox checked. A job sheet is unavailable.' if boards_missing else
+                           'Mailbox intake checked the operational area sheets.')}
     except Exception:
         if monitor_intake:
             from intake_monitor import interrupted
