@@ -1573,6 +1573,10 @@ def parse(message, attachments, *, allow_body_dispatch=True, allow_verified_regu
         parsed.market = 'Florence'
     if outage and subject_site and subject_site[3].upper() == 'NC' and parsed.city.lower() == 'gibson':
         parsed.market = 'Florence' if parsed.city.lower() == 'gibson' and re.search(r'\bDL-FLORENCE-CONSTRUCTION@charter\.com\b', body, re.I) else ''
+    if (outage and parsed.city.lower()=='nichols' and formats.incident_id(subject)
+            and re.search(r'\bNichols\s*,?\s*SC\b',subject,re.I)
+            and not re.search(r'\bNichols\s*,?\s*NC\b',subject+' '+body,re.I)):
+        parsed.market='Florence'
     if parsed.city.lower() in {'cheraw','lynchburg'}:
         parsed.market = 'Florence'
     if parsed.city.lower() in {'orangeburg','barnwell','blair','summerton','edgefield'}:
@@ -1643,8 +1647,41 @@ def closed_job(market, fields):
             or bool(re.search(r'\b(?:completed?|billed|cancel\w*)\b', str(fields.get('Status','')), re.I)))
 
 
+def prepare_incident(message,item):
+    """Unlinked, explicit ticketed dispatches are independent of old site work."""
+    from intake_guards import prepare_site
+    prepare_site(message,item)
+    ticket=formats.incident_id(item.get('incident_id') or '')
+    if (not ticket or item.get('type')!='Outage' or '_review_target' in item
+            or message.get('isDraft') or not assignments.trusted(message) or not assignments.job_mailbox(message)
+            or is_reply_subject(message.get('subject') or '') or item.get('_outage_reply')):
+        return
+    subject=str(message.get('subject') or '')
+    if formats.incident_id(subject)!=ticket:
+        return
+    top=' '.join(assignments.cover_note(message).split())
+    if re.search(r"\b(?:stand down|disregard|cancel\w*|hold|do not|don't|don't roll|restored|resolved|already|unless|if|waiting|confirmed completion)\b",top,re.I):
+        return
+    command=re.search(r'\b(?:send|dispatch|roll|engage)\s+(?:an? |the |your |our |fiber |on[- ]call ){0,4}(?:splicers?|crew|tech(?:nician)?s?)\b',top,re.I)
+    if not command and not item.get('_body_dispatch'):
+        return
+    tickets=set(re.findall(r'\bINC\s*(\d{9,15})\b',subject+' '+top,re.I))
+    source=message.get('internetMessageId') or message.get('id')
+    if (len(tickets)==1 and source and item.get('address') and item.get('city')
+            and not item.get('crq_id') and not item.get('calendar_road_only')):
+        item['_new_incident_source']=hashlib.sha256(str(source).encode()).hexdigest()
+
+
+def has_job_identity(sheet,v):
+    # A row with only old attachments or visibility settings is not a job.
+    return bool(str(v.get('Task Name') or '').strip()) or not any(
+        col.get('title')=='Task Name' for col in sheet.get('columns',[]))
+
+
 def locate(store, item, linked=None):
+    from intake_guards import same_unit_site, city_key
     found = []
+    ambiguous_site=False
     for market,sid in SEARCH_SHEETS.items():
         sheet = store.get_sheet(sid,force=True)
         for row in sheet.get('rows',[]):
@@ -1662,7 +1699,6 @@ def locate(store, item, linked=None):
             same_thread=bool(linked and linked[1]==sid and linked[2]['id']==row['id'])
             if match_crq and item.get('pid') and v.get('Portal Project ID') and item['pid']!=str(v['Portal Project ID']) and not (same_thread and may_correct_typed_id(v,item,'pid')):
                 raise GuardReview('CRQ identifier conflicts with the supplied PID.')
-            normalize = lambda text: re.sub(r'[^a-z0-9]','',str(text).lower())
             address = normalized_address(re.sub(r'\bloop\b','lp',item['address'],flags=re.I) if item.get('_port_dispatch') else item['address'])
             # Legacy rows often have a CRQ in the title but no PID column.
             # Accept only the full extracted address on one unique row; never fuzzy-match.
@@ -1673,7 +1709,9 @@ def locate(store, item, linked=None):
                 canonical_title=re.sub(r'\b'+long+r'\b',short,canonical_title)
             address_pattern=r'(?<![a-z0-9])'+r'[\W_]*'.join(map(re.escape,address))+r'(?![a-z0-9])'
             address_exists = not item.get('calendar_road_only') and len(address)>7 and re.search(address_pattern,canonical_title)
-            city_matches = not item['city'] or not v.get('City') or normalize(v['City']).startswith(normalize(item['city']))
+            if not address_exists and not item.get('calendar_road_only'):
+                address_exists=same_unit_site(title,item)
+            city_matches = not item['city'] or not v.get('City') or city_key(v['City'])==city_key(item['city'])
             # A newly issued, independent order at a formerly serviced site
             # must not overwrite the old work. Both identifiers must be new.
             if (address_exists and not same_thread and item.get('_ntp_confirmed')
@@ -1694,6 +1732,17 @@ def locate(store, item, linked=None):
             if match_address and crqid and existing_crq and crqid!=existing_crq and not (same_thread and may_correct_typed_id(v,item,'crq_id')):
                 raise GuardReview('This location already has a different CRQ. Review the maintenance event before linking.')
             existing_type = str(v.get('Portal Job Type') or ('CRQ' if re.search(r'\bCRQ',title+' '+str(v.get('Notes','')),re.I) else 'Standard'))
+            if (incoming_incident and not existing_incident and not same_thread
+                    and item.get('type')=='Outage' and (match_address or match_pid or match_wo)
+                    and '_review_target' not in item):
+                # A generated/local incident ID is never proof of a particular carrier ticket.
+                # Keep exact source retries and real same-thread enrichments idempotent.
+                new_source=item.get('_new_incident_source')
+                if not new_source or new_source!=v.get('Portal Intake Key'):
+                    if not (new_source and existing_type=='Outage' and match_address
+                            and closed_job(market,v) and item.get('market') in AREA):
+                        ambiguous_site=True
+                    continue
             if not same_thread and match_address and (item.get('type')=='Project')!=(existing_type=='Project') and not match_pid and not match_wo:
                 raise ValueError('A project at this location is separate from an existing non-project job. Office review required.')
             if not same_thread and match_address and item.get('type')=='Outage' and existing_type!='Outage' and not match_pid and not match_wo:
@@ -1701,7 +1750,11 @@ def locate(store, item, linked=None):
             if match_address and item['pid'] and v.get('Portal Project ID') and item['pid']!=str(v['Portal Project ID']) and not (same_thread and may_correct_typed_id(v,item,'pid')):
                 raise GuardReview('This address already has a different project ID. Office review required.')
             if match_pid or match_wo or match_address or match_crq or match_incident:
+                if not has_job_identity(sheet,v):
+                    raise GuardReview('The matching record has no job title. Verify the original before linking.')
                 found.append((market,sid,row,v))
+    if ambiguous_site and not found:
+        raise GuardReview('A different thread at this site has no confirmed incident number. Verify dispatch before linking.')
     if len(found)>1:
         from intake_guards import phase_matches
         found = phase_matches(found, item, linked)
@@ -1724,7 +1777,9 @@ def thread_match(store, message):
                 threads = json.loads(str(old.get('Portal Email Threads') or '[]'))
             except (ValueError,TypeError):
                 threads = []
-            if thread in threads:
+            if isinstance(threads,list) and thread in threads:
+                if not has_job_identity(sheet,old):
+                    raise GuardReview('A reply would attach to an empty job record. Verify the original work order.')
                 matches.append((market,sid,row,old))
     if len(matches)>1:
         raise GuardReview('This email chain is linked to multiple jobs. Office review required.')
@@ -1938,6 +1993,7 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
                 regular['type'] = item['type']
             item = regular
     # Replies may inherit the scope of one exact existing operational job.
+    prepare_incident(message,item)
     # New jobs require affirmative Spectrum evidence, not just a PID or city.
     if not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch') or item.get('_verified_work_order') or item.get('_cutover_source')) and not linked and not locate(store,item):
         if getattr(documents, 'unavailable', 0):
@@ -2079,6 +2135,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     if db is not None or retry_db is not None:
         message=dict(message,_intake_at=now())
     linked = thread_match(store,message)
+    prepare_incident(message,item)
     found = locate(store,item,linked)
     pending = bool(item.get('_pending_order'))
     escalation = item.get('_outage_reply')
@@ -2644,6 +2701,11 @@ def notify_import_assignment(store,jobkey,message_key,db=None):
     if len(rows)!=1:return None
     v=vals(sheet,rows[0])
     if str(v.get('Portal Intake Key',''))!=message_key or not v.get('Portal Claimed By'):return None
+    from intake_receipt import _active
+    if (not _active(area,v) or v.get('Date Completed') or not has_job_identity(sheet,v)
+            or str(v.get('Archived') or '').strip().casefold() in ('true','yes','1')
+            or re.search(r'\b(?:hold|archived|deleted)\b',str(v.get('Status') or ''),re.I)):
+        return {'state':'NEEDS_ATTENTION','detail':'Job changed before phone notification. Verify its current status.'}
     try:
         from mail_automation import bridge
         result=bridge(store,'POST','/fdgc/v1/assignment-alert',{'jobKey':jobkey})
@@ -2664,8 +2726,15 @@ def retained_import(store,key,jobkey):
     if not sid:return False
     sheet=store.get_sheet(sid,force=True)
     matches=[row for row in sheet.get('rows',[]) if str(row['id'])==rid]
-    if len(matches)!=1:return False
+    if len(matches)!=1 or not has_job_identity(sheet,vals(sheet,matches[0])):return False
     return any(a.get('name') in review_source_names(key) for a in store.list_row_attachments(sid,matches[0]['id']))
+
+
+def confirm_reply_target(store,sid,row_id):
+    sheet=store.get_sheet(sid,force=True)
+    matches=[r for r in sheet.get('rows',[]) if str(r['id'])==str(row_id)]
+    if len(matches)!=1 or not has_job_identity(sheet,vals(sheet,matches[0])):
+        raise GuardReview('The reply target changed or has no job title. Verify the original before linking.')
 
 
 def internal_reply_job(store, token, message, imported_sources):
@@ -3018,6 +3087,8 @@ def run(store, db, *, monitor_intake=False):
         from intake_changes import PassiveReply
         from intake_monitor import is_delivery_notice
         withdrawn = withdrawals([vals(ledger,r) for r in ledger.get('rows',[])])
+        from intake_direct import screen_run, conflict, check_direct
+        direct_run = screen_run(store,db,token,sid,stats,incoming,at=checked_at) if monitor_intake else None
         attempted = set()
         for message in reversed(messages):
             key = hashlib.sha256(str(message.get('internetMessageId') or message['id']).encode()).hexdigest()
@@ -3174,6 +3245,8 @@ def run(store, db, *, monitor_intake=False):
                         phase = 'recognizing job and area'
                         if not reply_job:
                             raise
+                    if not reply_job and direct_run is not None and conflict(direct_run,message,item):
+                        raise GuardReview('An office instruction conflicts with this assignment. Confirm the latest request and crew status before dispatch.')
                     if not reply_job and item.get('_packets'):
                         # Freeze one source before any child claims a row and
                         # reuse the same bytes for all the office originals.
@@ -3193,8 +3266,11 @@ def run(store, db, *, monitor_intake=False):
                     if reply_job:
                         # A confirmed reply only adds correspondence to the existing row.
                         market, row_id = reply_job.split(':', 1)
+                        target_sid=SEARCH_SHEETS[market.title()]
+                        confirm_reply_target(store,target_sid,row_id)
                         stats['_saved_job_key'] = jobkey = reply_job
-                        capture_email_files(store, token, message, SEARCH_SHEETS[market.title()], int(row_id), attachments, key)
+                        capture_email_files(store, token, message, target_sid, int(row_id), attachments, key)
+                        confirm_reply_target(store,target_sid,row_id)
                         stats['replies'] += 1
                     else:
                         jobkey = save_intake_delivery(store, db, token, message, item, attachments, key, stats, recovered_replay)
@@ -3306,8 +3382,7 @@ def run(store, db, *, monitor_intake=False):
         except Exception:
             stats['legacyFolderCleanupDeferred'] = 1
         if monitor_intake:
-            from intake_direct import check_direct
-            check_direct(store,db,token,sid,stats,withdrawn)
+            check_direct(store,db,token,sid,stats,withdrawn,screened=direct_run)
             from intake_monitor import reconcile
             reconcile(store,db,token,sid,stats)
         # Recap publication is reconciled by stable record key on the next poll.

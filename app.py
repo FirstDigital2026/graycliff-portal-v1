@@ -1277,6 +1277,11 @@ init_db()
 start_scheduler()
 
 
+if os.getenv('GRAYCLIFF_REPLY_REPAIR','').strip():
+    from reply_reconciliation import selected as verify_pending_reply
+    threading.Thread(target=verify_pending_reply,args=(store,db),daemon=True).start()
+
+
 @app.route("/healthz")
 def healthz():
     return {"ok": True, "app": APP_NAME}, 200

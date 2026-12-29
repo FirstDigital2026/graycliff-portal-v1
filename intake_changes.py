@@ -1,5 +1,5 @@
 """Apply fresh instructions only to a verified job. Never dispatch from quoted history."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -32,11 +32,19 @@ _READY = re.compile(
 _UNCERTAIN = re.compile(
     r"\?|\b(?:if|until|unless|once|when|possibly|may need|tentative|proposed|pending|waiting|awaiting|"
     r"supposed to|not yet|unconfirmed|could|would|might|incorrect|cancel\w*|disregard|ignore)\b",re.I)
+_DATE = r'\d{1,2}[./]\d{1,2}[./](?:20\d{2}|\d{2})\b'
 _SCHEDULE = re.compile(
-    r"\b(?:CRQ\s*[-#:]?\s*\d{6,15}\s+(?:for|on)|(?:re)?scheduled (?:for|on|from)|"
+    r"\b(?:(?P<move>(?:rescheduled|moved|changed|postponed) from)|"
+    r"CRQ\s*[-#:]?\s*\d{6,15}\s+(?:for|on)|(?:re)?scheduled (?:for|on|from)|"
     r"(?:cutover|cut over|window|CRQ) (?:is |has been )?(?:now )?(?:confirmed |approved )?(?:for|on)|"
     r"(?:rescheduled|moved|changed) to|confirmed for)\s*:?\s*"
-    r"(?P<date>\d{1,2}[./]\d{1,2}[./](?:20\d{2}|\d{2}))\b",re.I)
+    r"(?P<date>"+_DATE+r")",re.I)
+_CLOCK = re.compile(
+    r'[\s,]*(?:(?:at|from) )?(?P<hour>\d{1,2}):(?P<minute>[0-5]\d)(?::[0-5]\d)?'
+    r'(?:\s*(?P<meridian>[ap])\.?\s*m\.?)?(?![a-y0-9:])'
+    r'(?:\s*(?P<zone>(?:UTC|GMT)(?:\s*[+-]\d{1,2}(?::?\d{2})?)?|Z|[ECPM][DS]?T|'
+    r'EST|EDT|[+-]\d{4}|\+\d{2}:\d{2}|(?<=\s)-\d{2}:\d{2})(?![\w:]))?',re.I)
+_RANGE = re.compile(r'\s*(?:to\b|until\b|through\b|[-–—])\s*(?P<end>'+_DATE+r')?',re.I)
 _TICKET = re.compile(r'\bCRQ\s*[-#:]?\s*(\d{6,15})\b',re.I)
 _RESCHEDULE = re.compile(
     r'\b(?:reschedul\w*|postpon\w*|(?:move|change|delay|push back) (?:this |the )?(?:crq|window|cut ?over)'
@@ -232,7 +240,7 @@ def _newer(message,old):
 
 
 def _identity(message,old,item,note,same_thread):
-    import operations_intake as op
+    import intake_guards as guards
     title=str(old.get('Task Name') or '')
     subject=str(message.get('subject') or '')
     current=subject+' '+note
@@ -249,10 +257,13 @@ def _identity(message,old,item,note,same_thread):
             or any(item.get(k) and val and str(item[k])!=val for k,val in
                    (('pid',pid),('wo',wo),('crq_id',crq)))):
         return False
-    streets=lambda s:{op.normalized_address(x[0]) for x in re.finditer(
-        r'\b'+assignments._STREET+r'\b',s,re.I)}
-    sites=streets(current)
-    if sites and (len(sites)!=1 or sites!=streets(title)):
+    sites=guards.sites(subject)|guards.sites(note)
+    # A cover note can add a unit omitted by the subject, or vice versa.
+    # Never combine different streets or two distinct units.
+    if len(sites)==2 and len({s[0] for s in sites})==1:
+        sites={s for s in sites if s[1]}
+    if (guards.site_conflict(old,item) or guards.city_conflict(old,subject,note)
+            or (sites and (len(sites)!=1 or sites!=guards.sites(title)))):
         return False
     return bool((same_thread and message.get('conversationId') and old.get('Portal Intake Key'))
                 or (sites and (pids or orders)) or (crq and crq in tickets))
@@ -261,6 +272,78 @@ def _identity(message,old,item,note,same_thread):
 def _clear(values,keys):
     for key in keys:
         values.pop(key,None)
+
+
+def _day(text):
+    month,day,year=map(int,re.split('[./]',text))
+    return datetime(year if year>=100 else year+2000,month,day)
+
+
+def _local_start(day,clock,zone):
+    """Resolve the given clock first, then derive both date and shift in the service area."""
+    hour=int(clock['hour'])
+    if clock['meridian']:
+        if not 1<=hour<=12:
+            raise ValueError('Invalid hour')
+        hour=hour%12+(12 if clock['meridian'].lower()=='p' else 0)
+    wall=day.replace(hour=hour,minute=int(clock['minute']))
+    eastern=ZoneInfo('America/New_York')
+    zone=(zone or 'ET').upper().replace(' ','')
+    if zone in ('ET','EDT','EST'):
+        local=wall.replace(tzinfo=eastern)
+        if local.utcoffset()!=local.replace(fold=1).utcoffset() or (zone!='ET' and zone!=local.tzname()):
+            raise ValueError('Ambiguous local time')
+        return local
+    if zone in ('UTC','GMT','Z'):
+        source=timezone.utc
+    else:
+        offset=re.fullmatch(r'(?:GMT|UTC)?([+-])(\d{1,2})(?::?(\d{2}))?',zone)
+        if not offset or int(offset[3] or 0)>59:
+            raise ValueError('Unsupported timezone')
+        delta=timedelta(hours=int(offset[2]),minutes=int(offset[3] or 0))
+        if delta>timedelta(hours=14):
+            raise ValueError('Invalid offset')
+        source=timezone(delta if offset[1]=='+' else -delta)
+    return wall.replace(tzinfo=source).astimezone(eastern)
+
+
+def _confirmed_start(note,match):
+    """Distinguish a replacement appointment from a range spanning midnight."""
+    if re.search(r'\b(?:or|either|alternatively|options?|maybe|instead|tbd)\b',note,re.I):
+        raise ValueError('Unresolved choice')
+    day=_day(match['date'])
+    tail=note[match.end():]
+    if match['move']:
+        # "Rescheduled from A to B" names the superseded appointment first.
+        previous=_CLOCK.match(tail)
+        if previous:
+            tail=tail[previous.end():]
+        updated=re.match(r'\s+to\s+('+_DATE+r')',tail,re.I)
+        if not updated:
+            raise ValueError('No confirmed replacement date')
+        day=_day(updated[1])
+        tail=tail[updated.end():]
+    start=_CLOCK.match(tail)
+    if not start:
+        raise ValueError('No start time')
+    tail=tail[start.end():]
+    zone=start['zone']
+    span=_RANGE.match(tail)
+    if span:
+        finish=_CLOCK.match(tail,span.end())
+        if not finish or bool(start['meridian'])!=bool(finish['meridian']):
+            raise ValueError('Unclear start or end of window')
+        tail=tail[finish.end():]
+        zone=zone or finish['zone']
+        end_day=_day(span['end']) if span['end'] else day
+        if end_day<day or end_day>day+timedelta(days=1):
+            raise ValueError('Conflicting window dates')
+        _local_start(end_day,finish,finish['zone'] or zone)
+    if (re.search(r'\b(?:'+_DATE+r'|\d{1,2}:\d{2}|\d{1,2}\s*[ap]\.?m\b)',tail,re.I)
+            or re.match(r'^\s*[(]?(?:[+-]\d|[ap]\.?m\b|[A-Z]{2,5}\b|(?:central|pacific|mountain)\b)',tail)
+            or re.search(r'\b(?:central|pacific|mountain|universal)\s+time\b',tail,re.I)):
+        raise ValueError('Additional time, date or unrecognized timezone')
+    return _local_start(day,start,zone)
 
 
 def _schedule(message,old,item,values,note,verified,locked):
@@ -285,28 +368,15 @@ def _schedule(message,old,item,values,note,verified,locked):
         return
     match=matches[0]
     try:
-        month,day,year=map(int,re.split('[./]',match['date']))
-        when=datetime(year if year>=100 else year+2000,month,day).date()
+        start=_confirmed_start(note,match)
         effective=_effective_time(message)
-        if when<effective.date():
+        if start.astimezone(timezone.utc)<effective.replace(second=0,microsecond=0).astimezone(timezone.utc):
             raise ValueError('Stale window')
     except (TypeError,ValueError,KeyError):
-        _action(item,'Check the date of the updated CRQ before scheduling.')
+        _action(item,'Check the revised CRQ date, time and time zone. Existing schedule preserved.')
         return
-    tail=note[match.end():]
-    window=re.match(r'[\s,]*(?:at |from )?(\d{1,2}):([0-5]\d)(?::[0-5]\d)?\s*([ap]m)?\b',tail,re.I)
-    if not window:
-        _action(item,'Updated CRQ date received without a confirmed start time. Verify the work window.')
-        return
-    hour=int(window[1])
-    if hour>23 or (window[3] and not 1<=hour<=12):
-        _action(item,'Verify the start time for the updated CRQ.')
-        return
-    if window[3]:
-        hour=hour%12+(12 if window[3].lower()=='pm' else 0)
-    if when==effective.date() and (hour,int(window[2]))<(effective.hour,effective.minute):
-        _action(item,'The updated CRQ start time has passed. Verify the work window before dispatch.')
-        return
+    when=start.date()
+    hour=start.hour
     values.update({'Portal Planned Date':when.isoformat(),'Due Date':when.isoformat(),
                    'Portal Work Shift':'Night' if hour<6 or hour>=18 else 'Day'})
 
@@ -350,7 +420,8 @@ def apply_followup(message,old,item,values,*,same_thread,closed):
             _clear(values,_DEADLINE)
         if old.get('Portal Job Type')=='CRQ':
             _clear(values,_PLAN)
-        if new and (pause or release or _READY.search(note) or item.get('email_deadline') or _SCHEDULE.search(note)):
+        if new and (pause or release or _READY.search(note) or item.get('email_deadline')
+                    or _SCHEDULE.search(note) or _RESCHEDULE.search(note)):
             _action(item,'Job change could not be matched to the confirmed site. Check the current message before dispatch.')
         return
     if pause:

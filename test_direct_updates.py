@@ -1,6 +1,7 @@
 """In-memory direct-mail tests. No live account, job or outbound provider."""
 import hashlib
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +9,7 @@ import intake_direct as direct
 import intake_direct_updates as updates
 import operations_intake as op
 import test_intake_guards as fixture
+import test_delivery_resilience as delivery
 from test_intake_monitor import sheet
 
 
@@ -90,8 +92,10 @@ class Conversation(unittest.TestCase):
         self.report.assert_called_once()
         now=updates.scopes(self.owner,cutover)
         self.assertFalse(now & updates.scopes(self.owner,dict(cutover,conversationId='different',
+                                                               internetMessageId='<next@example.invalid>',
                                                                subject='PID '+fixture.PID+' CRQ009999900001')))
-        self.assertTrue(now & updates.scopes(self.owner,dict(cutover,conversationId='different')))
+        self.assertTrue(now & updates.scopes(self.owner,dict(cutover,conversationId='different',
+                                                             internetMessageId='<revised@example.invalid>')))
 
     def test_prior_stop_prevents_forwarded_copy_in_next_poll(self):
         self.msg['conversationId']='original'
@@ -140,6 +144,29 @@ class Conversation(unittest.TestCase):
         self.save.assert_not_called()
         self.parse.assert_not_called()
         self.phone.assert_not_called()
+
+    def test_mixed_stop_only_blocks_field_work(self):
+        self.msg['conversationId']='unit-thread'
+        stop=self._reply('Hold this job until billing confirms.')
+        self._batch(self.msg,stop)
+        self.assertEqual(self.run_pass()['directSuppressed'],1)
+        self.run_pass()
+        self.phone.assert_not_called()
+        self.save.assert_not_called()
+        self.report.assert_called_once()
+        self.assertNotIn('billing',str(self.report.call_args))
+        for text in ['Please cancel the invoice.','Please hold this payment.',
+                     'Are the billing details correct?', 'Please disregard the estimate.',
+                     'Invoice copied.<br>From: old@example.invalid<br>Do not dispatch.']:
+            self.assertFalse(updates.classify(self._reply(text)))
+
+    def test_replies_match_exact_parent_across_mailbox_threads(self):
+        parent=dict(self.msg,subject='Service outage',conversationId='a')
+        control=dict(self._reply('Disregard.'),subject='Re: Service outage',conversationId='b',
+                     internetMessageHeaders=[{'name':'In-Reply-To','value':parent['internetMessageId']}])
+        self.assertTrue(updates.scopes(self.owner,parent) & updates.scopes(self.owner,control,control=True))
+        self.assertFalse(updates.scopes(self.owner,parent) & updates.scopes(self.owner,dict(control,
+                         internetMessageHeaders=[{'name':'References','value':parent['internetMessageId']}]),control=True))
 
     def test_only_known_disclaimer_is_ignored(self):
         self.msg['body']={'content':'may contain information that is confidential,<br>'
@@ -219,4 +246,105 @@ class Conversation(unittest.TestCase):
         self.run_pass()
         self.write.assert_not_called()
         self.phone.assert_not_called()
+        self.report.assert_called_once()
+
+
+class CrossMailbox(unittest.TestCase):
+    def setUp(self):
+        original_alert=op.intake_alert_detail
+        self.c=c=delivery.Delivery()
+        self.addCleanup(c.doCleanups)
+        c.setUp()
+        op.intake_alert_detail.side_effect=original_alert
+        c.source.update(conversationId='cross')
+        self.shared=c.source['toRecipients'][0]['emailAddress']['address']
+        self.owner='unit-office@firstdigitalsc.com'
+        c.mailbox.return_value=self.shared
+        self.enterContext(patch.dict(os.environ,{direct.SETTING:json.dumps(
+            {'mailbox':self.owner,'after':c.ago(60)})}))
+        self.stop=dict(c.source,id='two',internetMessageId='<two@example.invalid>',
+                       subject='RE: Service request',body={'content':'Do not dispatch. Waiting on the estimate.'},
+                       receivedDateTime=c.ago(3))
+        self.meta=self.enterContext(patch.object(direct,'_metadata'))
+        self.get=self.enterContext(patch.object(direct,'_get',side_effect=lambda token,root,m:m))
+        self.phone=self.enterContext(patch.object(op,'notify_import_assignment',return_value=None))
+        self.packet=self.enterContext(patch.object(direct,'_packet',side_effect=AssertionError('Unexpected MIME')))
+        self.report=self.enterContext(patch('intake_monitor.report'))
+        self.enterContext(patch('intake_monitor.reconcile'))
+
+    def route(self,private,primary):
+        self.meta.return_value=[dict(private,toRecipients=[fixture.recipient(self.owner)])] if private else []
+        self.c.list_recent_messages.return_value=[primary] if primary else []
+        self.c.get_message_details.return_value=primary
+
+    def poll(self):
+        stats=op.run(self.c.store,self.c.db,monitor_intake=True)
+        self.assertTrue(stats['ok'])
+        return stats
+
+    def test_direct_stop_precedes_shared_dispatch_and_one_notice(self):
+        self.route(self.stop,self.c.source)
+        self.assertEqual(self.poll()['created'],0)
+        self.assertIn('office instruction',self.c.info['Detail'])
+        self.route(None,None)
+        self.poll()
+        self.phone.assert_not_called()
+        self.packet.assert_not_called()
+        self.report.assert_not_called()
+        self.assertEqual(self.c.send.call_count,1)
+        self.assertNotIn('estimate',str(self.c.info))
+
+    def test_shared_stop_precedes_direct_dispatch_and_one_notice(self):
+        self.stop['body']={'content':'This one is on hold for now.'}
+        self.route(self.c.source,self.stop)
+        self.assertEqual(self.poll()['directSuppressed'],1)
+        self.route(self.c.source,None)
+        self.poll()
+        self.phone.assert_not_called()
+        self.packet.assert_not_called()
+        self.report.assert_not_called()
+        self.assertEqual(self.c.send.call_count,1)
+        self.assertEqual(self.c.store.rows,[])
+
+    def test_stop_persists_when_assignment_arrives_one_poll_later(self):
+        self.route(self.stop,None)
+        self.poll()
+        self.route(None,self.c.source)
+        self.assertEqual(self.poll()['created'],0)
+        self.phone.assert_not_called()
+
+    def test_shared_stop_persists_after_inbox_move(self):
+        self.stop['body']={'content':'Disregard.'}
+        self.route(None,self.stop)
+        self.poll()
+        self.route(self.c.source,None)
+        self.assertEqual(self.poll()['directSuppressed'],1)
+        self.phone.assert_not_called()
+        self.packet.assert_not_called()
+
+    def test_verified_parent_header_links_different_mailbox_threads(self):
+        self.stop.update(conversationId='other-thread',body={'content':'Disregard.'})
+        self.route(self.c.source,self.stop)
+        self.c.get_message_details.return_value=dict(self.stop,internetMessageHeaders=[
+            {'name':'In-Reply-To','value':self.c.source['internetMessageId']}])
+        self.assertEqual(self.poll()['directSuppressed'],1)
+        self.phone.assert_not_called()
+        self.packet.assert_not_called()
+        self.c.get_message_details.return_value['internetMessageId']='<wrong@example.invalid>'
+        self.assertFalse(direct._shared_scopes('offline',self.owner,self.stop)
+                         & updates.scopes(self.owner,self.c.source))
+
+    def test_unrelated_financial_message_does_not_block(self):
+        self.stop['body']={'content':'Please cancel the invoice.'}
+        self.route(self.stop,self.c.source)
+        self.assertEqual(self.poll()['created'],1)
+        self.phone.assert_called_once()
+
+    def test_direct_reader_unavailable_preserves_primary(self):
+        self.route(None,self.c.source)
+        self.meta.side_effect=RuntimeError('offline')
+        with patch('builtins.print'):
+            stats=self.poll()
+        self.assertEqual((stats['created'],stats['directCheckErrors']),(1,1))
+        self.phone.assert_called_once()
         self.report.assert_called_once()

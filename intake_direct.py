@@ -80,7 +80,7 @@ def _metadata(token,root,start,end):
 
 
 def _get(token,root,m,raw=False):
-    query=urlencode({'$select':'id,subject,body,receivedDateTime,sentDateTime,from,sender,internetMessageId,conversationId,'
+    query=urlencode({'$select':'id,subject,body,receivedDateTime,sentDateTime,from,sender,internetMessageId,internetMessageHeaders,conversationId,'
                                'toRecipients,ccRecipients,isDraft,hasAttachments'})
     return graph._request('GET',root+'/messages/'+quote(m['id'],safe='')+('/$value' if raw else '?'+query),token=token)
 
@@ -259,14 +259,20 @@ def _process(store,db,token,sid,root,m,key,stats,withdrawn):
         return True
 
 
-def _alert(db,token,stats,key,m,reason='check',job=''):
+def _alert(db,token,stats,key,m,reason='check',job='',*,primary=''):
     from intake_monitor import report
+    if primary and not job:
+        from intake_alerts import status
+        # A control in one mailbox and an assignment in the other represent
+        # one interruption. Respect the shared reader's durable alert claim.
+        if status(db,primary) not in (None,'Rejected'):
+            return
     stats['directAlerts']=stats.get('directAlerts',0)+1
     try:
         stamp=_time(m.get('receivedDateTime')).strftime('%Y-%m-%d %H:%M UTC')
     except (TypeError,ValueError,KeyError):
         stamp='an unconfirmed time'
-    report(db,token,stats,'direct:'+key,'Check a directly addressed Graycliff request',
+    report(db,token,stats,primary or 'direct:'+key,'Check a directly addressed Graycliff request',
            updates.ACTIONS[reason]+' Check the office mailbox with its owner for mail received at '+stamp+'.',job)
 
 
@@ -301,18 +307,19 @@ def _screen(token,root,owner,start,now,known,db,stats):
                     or not start<=_time(m.get('receivedDateTime'))<now):
                 raise ValueError('Source changed.')
             action=updates.classify(m)
-            pending.append((m,key,action,updates.scopes(owner,m)))
+            pending.append((m,key,action,updates.scopes(owner,m,control=bool(action))))
         except Exception:
             pending.append((info,key,'check',updates.scopes(owner,info)))
     return pending
 
 
-def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,blocked):
-    import operations_intake as op
+def _remember(db,pending,now,blocked,*,shared=False):
     # Suppression is conservative and never a match for a board update.
     # A stop can precede its forwarded original. Preserve opaque keys through
     # later scans, including when the newer control is already marked checked.
     controls=updates.BLOCK|{'check','conditional'}
+    sql=('INSERT OR REPLACE INTO shared_direct_stops(scope,stamp) VALUES (?,?)' if shared else
+         'INSERT OR REPLACE INTO direct_stops(scope,stamp) VALUES (?,?)')
     with db() as c:
         for _,key,action,scopes in pending:
             if action in controls:
@@ -322,8 +329,12 @@ def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,bl
                         # An unconfirmed instruction warrants review now. It
                         # cannot impose a two-day veto on subsequent orders.
                         continue
-                    c.execute('INSERT OR REPLACE INTO direct_stops(scope,stamp) VALUES (?,?)',
-                              (scope,now.timestamp()))
+                    c.execute(sql,(scope,now.timestamp()))
+
+
+def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,blocked,covered,shared):
+    import operations_intake as op
+    controls=updates.BLOCK|{'check','conditional'}
     # Process the original request ahead of routine forwards on that thread.
     for m,key,action,scopes in sorted(pending,key=lambda p:str(p[0].get('receivedDateTime') or '')):
         if not key:
@@ -336,7 +347,7 @@ def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,bl
                                     (candidate(other_mail) and _time(other_mail['receivedDateTime'])>=_time(m['receivedDateTime'])))
                                     for other_mail,other,reason,related in pending)):
                     job=updates.hold(store,token,root,m)
-                _alert(db,token,stats,key,m,'held' if job else action,job)
+                _alert(db,token,stats,key,m,'held' if job else action,job,primary=covered.get(key,'') if not job else '')
             elif _time(m['receivedDateTime'])>=end and not (scopes & blocked):
                 # Keep the normal shared-mailbox head start for new work.
                 continue
@@ -346,7 +357,8 @@ def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,bl
                     # A same-batch control already has one office alert.
                     if not any(reason in controls and related & scopes
                                for _,_,reason,related in pending):
-                        _alert(db,token,stats,key,m)
+                        primary=next((source for source,related in shared if related & scopes),'')
+                        _alert(db,token,stats,key,m,primary=primary)
                 elif not op.recent_source(m['receivedDateTime'],now):
                     raise ValueError('A delayed request needs confirmation before dispatch.')
                 elif _process(store,db,token,sid,root,m,key,stats,withdrawn):
@@ -360,11 +372,25 @@ def _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,bl
             c.execute('INSERT OR IGNORE INTO direct_checked VALUES (?,?)',(key,now.timestamp()))
 
 
-def check_direct(store,db,token,sid,stats,withdrawn,*,at=None):
+def _shared_scopes(token,owner,m):
+    """The shared inbox list omits reply headers. Restrict the extra read to
+    trusted operational replies and bind the result to this exact source."""
+    if m.get('internetMessageHeaders') is None and m.get('internetMessageId') and _REPLY.match(str(m.get('subject') or '')):
+        try:
+            details=graph.get_message_details(token,m['id'])
+            if all(details.get(k)==m.get(k) for k in ('id','internetMessageId','receivedDateTime','subject','from')):
+                return updates.scopes(owner,dict(m,internetMessageHeaders=details.get('internetMessageHeaders')),control=True)
+        except Exception:
+            # The verified thread, ticket and phase identifiers are still valid.
+            pass
+    return updates.scopes(owner,m,control=True)
+
+
+def screen_run(store,db,token,sid,stats,incoming,*,at=None):
+    """Read both routes before any assignment. Only opaque control keys persist."""
     raw=os.getenv(SETTING,'').strip()
     if not raw:
-        return
-    from intake_monitor import report
+        return {}
     import operations_intake as op
     now=at or datetime.now(timezone.utc)
     try:
@@ -378,7 +404,7 @@ def check_direct(store,db,token,sid,stats,withdrawn,*,at=None):
         start=max(now-timedelta(hours=24),activation)
         end=now-timedelta(minutes=2)
         if start>=end:
-            return
+            return {}
         ledger=store.get_sheet(sid,force=True)
         known={str(op.vals(ledger,r).get('Message Key')) for r in ledger.get('rows',[])}
         with db() as c:
@@ -388,12 +414,78 @@ def check_direct(store,db,token,sid,stats,withdrawn,*,at=None):
             c.execute('CREATE TABLE IF NOT EXISTS direct_stops (scope TEXT PRIMARY KEY,stamp REAL)')
             c.execute('DELETE FROM direct_stops WHERE stamp<?',((now-timedelta(days=2)).timestamp(),))
             blocked={r[0] for r in c.execute('SELECT scope FROM direct_stops')}
+            c.execute('CREATE TABLE IF NOT EXISTS shared_direct_stops (scope TEXT PRIMARY KEY,stamp REAL)')
+            c.execute('DELETE FROM shared_direct_stops WHERE stamp<?',((now-timedelta(days=2)).timestamp(),))
+            shared_blocked={r[0] for r in c.execute('SELECT scope FROM shared_direct_stops')}
+        shared=[]
+        address=graph.mailbox().casefold()
+        for m in incoming:
+            if not isinstance(m,dict) or not m.get('id'):
+                continue
+            try:
+                if (not assignments.trusted(m) or m.get('isDraft')
+                        or address not in (_addresses(m,'toRecipients')|_addresses(m,'ccRecipients'))
+                        or not start<=_time(m['receivedDateTime'])<=now):
+                    continue
+                if m.get('internetMessageId'):
+                    known.add(hashlib.sha256(m['internetMessageId'].encode()).hexdigest())
+                reason=updates.classify(m)
+                if reason not in updates.BLOCK|{'conditional'}:
+                    continue
+                source=hashlib.sha256(str(m.get('internetMessageId') or m['id']).encode()).hexdigest()
+                shared.append((m,source,reason,_shared_scopes(token,owner,m)))
+            except (AttributeError,KeyError,TypeError,ValueError):
+                # Malformed shared mail remains owned by its normal review path.
+                continue
+        _remember(db,shared,now,shared_blocked,shared=True)
         stats['directChecked']=0
         pending=_screen(token,root,owner,start,now,known,db,stats)
-        _screened_process(store,db,token,sid,stats,withdrawn,root,pending,now,end,blocked)
+        _remember(db,pending,now,blocked)
+        return dict(owner=owner,root=root,pending=pending,now=now,end=end,blocked=blocked,
+                    shared_blocked=shared_blocked,covered={},shared=[(key,scopes) for _,key,_,scopes in shared])
     except Exception as exc:
-        stats['directCheckErrors']=1
-        print('Office source check deferred:',type(exc).__name__,getattr(exc.__cause__,'code',0),flush=True)
-        # The shared mailbox remains operational even during an owner access failure.
-        report(db,token,stats,'direct-check:'+now.date().isoformat(),'Check direct job intake',
-               'The secondary office mailbox could not be checked. The shared inbox is still processed.')
+        _deferred(db,token,stats,now,exc)
+        return {}
+
+
+def _deferred(db,token,stats,now,exc):
+    from intake_monitor import report
+    stats['directCheckErrors']=1
+    print('Office source check deferred:',type(exc).__name__,getattr(exc.__cause__,'code',0),flush=True)
+    report(db,token,stats,'direct-check:'+now.date().isoformat(),'Check direct job intake',
+           'The secondary office mailbox could not be checked. The shared inbox is still processed.')
+
+
+def conflict(screened,message,item):
+    """Guard a shared assignment against an independently received direct stop."""
+    if not screened or not screened['blocked'] or not assignments.trusted(message):
+        return False
+    if item.get('_pending_order') or item.get('_suppress_dispatch'):
+        return False
+    import intake_changes
+    if intake_changes._HOLD.search(intake_changes._direct(message)):
+        return False  # let the primary handler apply a safe hold on an existing job
+    scopes=updates.scopes(screened['owner'],message)
+    if not scopes & screened['blocked']:
+        return False
+    # The shared handler raises GuardReview with a fixed explanation. Avoid
+    # sending a second warning for the very same conflict from the direct pass.
+    for _,key,reason,related in screened['pending']:
+        if reason in updates.BLOCK|{'conditional','check'} and related & scopes:
+            source=message.get('internetMessageId') or message.get('id')
+            if source:
+                screened['covered'][key]=hashlib.sha256(str(source).encode()).hexdigest()
+    return True
+
+
+def check_direct(store,db,token,sid,stats,withdrawn,*,at=None,screened=None):
+    if screened is None:
+        screened=screen_run(store,db,token,sid,stats,(),at=at)
+    if not screened:
+        return
+    try:
+        _screened_process(store,db,token,sid,stats,withdrawn,screened['root'],screened['pending'],
+                          screened['now'],screened['end'],screened['blocked']|screened['shared_blocked'],
+                          screened['covered'],screened['shared'])
+    except Exception as exc:
+        _deferred(db,token,stats,screened['now'],exc)
