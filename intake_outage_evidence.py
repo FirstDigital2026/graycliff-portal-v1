@@ -243,6 +243,9 @@ def forwarded_outage(message, attachments, documents):
         if any(re.search(r'(?<![\w/])'+_STREET+r'\b',text,re.I) for text in (subject,current)):
             raise ValueError('The node dispatch has a competing service location.')
         address, city = crossings[0]['address'],crossings[0]['city'].title()
+        if not internal and not direct:
+            from intake_node_site import reported_crossing
+            address = reported_crossing(message, attachments, documents, node, current, later, address, city)
     else:
         site = (sites or fields)[0]
         address, city = site['address'],site['city'].title()

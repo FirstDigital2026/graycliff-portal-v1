@@ -208,6 +208,44 @@ def charter_project_site(subject, documents, cities):
     return next(iter(verified), '')
 
 
+def charter_project_title(subject, documents, city):
+    """Expand a phase-only project label using a matching plan's relocation heading."""
+    phases = CCR_PHASES.fullmatch(re.sub(r'^\s*\d{7,12}\s+', '', subject).strip())
+    if not phases or not city:
+        return ''
+    # A project can cross many streets. Never select a street from a list of
+    # map labels, a filename alone or a different project's corridor.
+    suffix = r'(?:RD|ROAD|ST|STREET|AVE|AVENUE|DR|DRIVE|BLVD|BOULEVARD|HWY|HIGHWAY)'
+    heading = re.compile(CCR_PHASES.pattern + r"[ \t]+([A-Z][A-Z .'-]{0,60}?)[ \t]+"
+                         + suffix + r'\.?[ \t]+RELOCATION(?=[ \t]*(?:$|[-–—]))', re.I)
+    titles = set()
+    for name, text in documents:
+        lines = [' '.join(line.split()) for line in text.splitlines()[:80]]
+        cover = '\n'.join(lines)
+        refs = {m.groups() for m in CCR_PHASES.finditer(name+'\n'+cover)}
+        if not refs:
+            continue
+        if refs != {phases.groups()}:
+            return ''
+        if not re.search(r'\b(?:Charter Communications|Spectrum)\b', cover, re.I):
+            continue
+        for line in lines:
+            match = heading.match(line)
+            if not match:
+                continue
+            street = match[3].strip()
+            label = re.escape(street)
+            prefix = CCR_PHASES.match(name)
+            if (not prefix or not name.lower().endswith('.pdf')
+                    or not re.match(r'[ _-]+'+label+r'(?: +'+suffix+r'\.?)? +RELOCATION\b',
+                                    name[prefix.end():], re.I)
+                    or not re.search(r'^'+label+r' +'+suffix+r'\.? +[-–—] +[^\n]*\bCORRIDOR[ ,:-]+'
+                                     +re.escape(city)+r'[ ,]+(?:SC|NC)(?: +\d{5})?$', cover, re.M | re.I)):
+                return ''
+            titles.add(f'CCR Phase {phases[1]} & {phases[2]} – {street.title()} Relocation')
+    return next(iter(titles)) if len(titles)==1 else ''
+
+
 def greenfield_packet_city(project_id, attachments):
     """Verify a numbered TWSC packet using the BOM and service-address roster."""
     files = [(str(a.get('name') or '').strip().upper(), a) for a in attachments
