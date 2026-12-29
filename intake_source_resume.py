@@ -88,6 +88,8 @@ def resume(store, db, token, ledger_id, failed, imported, holds, now, stats, dir
             op.capture_email_files(store,token,message,sid,rid,files,key)
             if not op.retained_import(store,key,job) or confirm() != (sid,rid,expected):
                 raise ValueError('Return source not verified.')
+            import intake_readback
+            intake_readback.recheck(store,db,job,key)
             phone = op.notify_import_assignment(store,job,key,db,expected=expected) or {}
             ack = intake_receipt.recover_waiting(store,db,token,job,key)
             reason = []

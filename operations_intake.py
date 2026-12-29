@@ -35,6 +35,7 @@ import intake_evidence as evidence
 import intake_assignment as assignments
 from intake_guards import GuardReview, check_match
 import email_deadlines
+import intake_schedule
 
 AREA = {'Florence': 2515846899388292, 'Columbia': 8067039099834244}
 SEARCH_SHEETS = {**AREA, 'History':3889686678294404}
@@ -1903,6 +1904,10 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
         if tracking:
             return tracking
     linked = thread_match(store,message)
+    if linked and linked[0]=='History':
+        from intake_duplicate_return import followup
+        if correspondence:=followup(store,message,linked,attachments,documents):
+            return correspondence
     if not fillin and (allow_body_dispatch or morning_light_retry_detail==LIGHT_RESOLUTION_HOLD):
         from intake_return_visit import recognize
         if dispatch:=recognize(message,attachments,documents):
@@ -2031,10 +2036,11 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
             if item['type'] in {'CRQ','Project'}:
                 regular['type'] = item['type']
             item = regular
+    intake_schedule.recognize(store,message,item,linked,documents)
     # Replies may inherit the scope of one exact existing operational job.
     prepare_incident(message,item)
     # New jobs require affirmative Spectrum evidence, not just a PID or city.
-    if not (confirmed_scope or item.get('verified_work_package') or item.get('_body_dispatch') or item.get('_verified_work_order') or item.get('_cutover_source')) and not linked and not locate(store,item):
+    if not (confirmed_scope or item.get('_carrier_work') or item.get('verified_work_package') or item.get('_body_dispatch') or item.get('_verified_work_order') or item.get('_cutover_source')) and not linked and not locate(store,item):
         if getattr(documents, 'unavailable', 0):
             raise IncompleteIntakeEvidence('An attachment could not be read for job evidence.')
         raise ValueError(SPECTRUM_SCOPE_HOLD)
@@ -2088,6 +2094,8 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
                 raise
             item['_source_followup'] = 'Original email retained. Check work files for a linked, missing or unreadable attachment.'
             item['_document_followup'] = ' '.join(filter(None, [item.get('_document_followup'), item['_source_followup']]))
+    import intake_readback as readback
+    readback.verify(store,sid,row['id'],item,db=db or retry_db,key=key)
     if jobtype=='Project' and market!='History' and not closed and not item.get('_suppress_dispatch'):
         try:
             from mail_automation import bridge
@@ -2120,6 +2128,7 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
     if db is not None and not item.get('_pending_order') and not item.get('_suppress_dispatch'):
         import intake_receipt
         options = {'separate':True} if message.get('_separate_packet') else {}
+        readback.verify(store,sid,row['id'],item,db=db or retry_db,key=key)
         state['acknowledgment']=intake_receipt.finish(store,db,token,jobkey,key,**options)
     return jobkey
 
@@ -2184,10 +2193,14 @@ def _assign_and_remember(store,market,values,item,db,source):
 
 
 def save_job_row(store, message, item, key, state, db, retry_db=None):
+    import intake_readback as readback
     state.pop("acknowledgment",None)
     if db is not None or retry_db is not None:
         message=dict(message,_intake_at=now())
     linked = thread_match(store,message)
+    if '_return_handoff' in item:
+        from intake_duplicate_return import save_followup
+        return save_followup(store,message,item,key,state,linked)
     prepare_incident(message,item)
     found = locate(store,item,linked)
     pending = bool(item.get('_pending_order'))
@@ -2261,6 +2274,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             raise ValueError('A matching job changed while you were reviewing. Refresh and select the matching job before saving.')
     from intake_guards import check_withdrawal
     check_withdrawal(message, item, key, creating=not found)
+    intake_schedule.revalidate(message,item,found)
     if found:
         market,sid,row,old = found
         if (old.get('Portal Job Type')=='CRQ' and item.get('planned_date') and not closed_job(market,old)
@@ -2336,6 +2350,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     if pending and row:
         # Only retain correspondence on a previous job. A later hold notice
         # cannot change its status, IDs, assignments, due dates or field access.
+        readback.expect(item,old,{})
         state['updated'] += 1
         return market,sid,row,str(old.get('Portal Job Type') or 'Standard'),closed_job(market,old)
     values = {'Portal Project ID':item['pid'] or old.get('Portal Project ID',''),
@@ -2385,7 +2400,12 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         values = record_return(store,sid,row,old,item,message,key)
     elif row and not pending:
         from intake_changes import apply_followup
-        apply_followup(message,old,item,values,same_thread=bool(linked),closed=closed)
+        if item.get('_calendar_window'):
+            intake_schedule.apply(message,item,old,values,newer=newer,closed=closed)
+            if 'Portal Field Audit' in values:
+                ensure_columns(store,sid,['Portal Field Audit','Portal Hold Reason','Portal Hold Waiting'])
+        else:
+            apply_followup(message,old,item,values,same_thread=bool(linked),closed=closed)
         if values.get('Status')=='On hold':
             ensure_columns(store,sid,['Portal Hold Reason','Portal Hold Waiting'])
         if 'Portal Planned Date' in values:
@@ -2409,6 +2429,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             if pending:
                 raise ValueError('An existing source key could not be matched to the held job.')
             row = prior[0]
+            readback.expect(item,vals(sheet,row),values,prior_key=key)
         else:
             incident = (item.get('incident_id') or 'EV-'+hashlib.sha256(key.encode()).hexdigest()[:12].upper()) if jobtype=='Outage' else ''
             planning_note='\nNTP completion date not supplied. Confirm scheduling date before planning work.' if jobtype=='Standard' and not item['ntp_due'] else ''
@@ -2435,6 +2456,9 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                                'Notes':'On hold. '+item['_pending_reason']+'\n'+values['Notes']})
             if jobtype=='Outage' and not item.get('_defer_on_call'):
                 _assign_and_remember(store,market,values,item,retry_db or db,escalation[2] if escalation else key)
+            if item.get('_calendar_window'):
+                intake_schedule.apply(message,item,old,values,newer=newer,closed=closed)
+            readback.expect(item,{},values)
             row = create_job_once(store, sid, values, key, db if (
                 db is not None and retry_db is None and '_review_target' not in item and not message.get('_separate_packet')) else None)
             state['_saved_job_key'] = market.lower()+':'+str(row['id'])
@@ -2452,8 +2476,10 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             state['created'] += 1
             if db is not None and not pending:
                 import intake_receipt
+                readback.remember(db,market.lower()+':'+str(row['id']),key,item)
                 intake_receipt.reserve(db,market.lower()+':'+str(row['id']),key)
     else:
+        readback.expect(item,old,values)
         write(store,sid,values,row['id'])
         state['updated'] += 1
     return market, sid, row, jobtype, closed
@@ -3038,6 +3064,13 @@ def intake_alert_detail(db, token, key, message, detail, *, regular=False, job_k
     return detail + (' Office alert: '+alert+'.' if alert else '')
 
 
+def incomplete_poll(stats):
+    return any(stats.get(k) for k in (
+        'unavailableBoards','watchErrors','alertCheckErrors','sourceCheckErrors','directoryUnavailable',
+        'historyUnavailable','directCheckErrors','unreadableHeaders','officeAlertBounces','officeDeliveryIssues',
+        'receiptCheckDeferred','intakeCheckErrors','sourceScanDeferred','failed'))
+
+
 def _record_inbox_health(db,ok,stats):
     """A reporting write must neither reverse a completed poll nor hide its failure."""
     import time
@@ -3362,6 +3395,12 @@ def run(store, db, *, monitor_intake=False):
                     imported_sources[key] = (subject_key(message.get('subject', '')), jobkey)
                     detail = ('Reply saved to the existing job using its original email chain.' if reply_job
                               else 'Job and original email saved; existing field status preserved.')
+                    if not reply_job and item.get('_calendar_applied'):
+                        detail = 'Work window verified on the saved job. '+intake_schedule.marker(item['_calendar_window'])+'.'
+                        if item.get('_schedule_released'):
+                            detail += ' Scheduling hold cleared. No crew assigned.'
+                    if not reply_job and item.get('_return_handoff'):
+                        detail = 'Follow-up saved on the confirmed active order. The duplicate remains canceled.'
                     if not reply_job and item.get('_format_fallback') and item['type']=='Standard':
                         detail = intake_alert_detail(db, token, key, message,
                                                      detail+' Job type defaulted to Regular. Change it on the job if needed.', regular=True, job_key=jobkey)
@@ -3474,13 +3513,15 @@ def run(store, db, *, monitor_intake=False):
         except Exception as exc:
             stats['recapSyncDeferred']=1
             print('Recap synchronization deferred:',type(exc).__name__,flush=True)
-        _record_inbox_health(db,True,stats)
+        degraded = incomplete_poll(stats)
+        _record_inbox_health(db,not degraded,stats)
         boards_missing = bool(stats.get('unavailableBoards'))
         audit(store,sid,'SYSTEM',Subject='Graycliff mailbox connection',
-              State='Needs attention' if boards_missing else 'Connected',
+              State='Needs attention' if degraded else 'Connected',
               Detail='Inbox checked. '+json.dumps({'regularFallback':True,**stats}))
-        return {'ok':not boards_missing,'configured':True,**stats,
+        return {'ok':not degraded,'configured':True,**stats,
                 'message':('Mailbox checked. A job sheet is unavailable.' if boards_missing else
+                           'Mailbox checked. Intake or verification requires attention.' if degraded else
                            'Mailbox intake checked the operational area sheets.')}
     except Exception:
         if monitor_intake:

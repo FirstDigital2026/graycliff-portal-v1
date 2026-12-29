@@ -119,9 +119,9 @@ class Delivery(unittest.TestCase):
                        'rows':[{'id':5,'cells':[{'columnId':i,'value':v} for i,v in enumerate(values.values(),1)]}]}
         return values
 
-    def run_poll(self):
+    def run_poll(self,*,healthy=True):
         result = op.run(self.store,self.db)
-        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['ok'],healthy,result)
         return result
 
     def test_retry_and_overlapping_pages_create_one_job_and_one_ack(self):
@@ -165,9 +165,9 @@ class Delivery(unittest.TestCase):
 
     def test_unconfirmed_post_survives_lost_ledger_and_restart(self):
         self.store.loss='before'
-        self.run_poll()
+        self.run_poll(healthy=False)
         self.store.loss=''
-        self.run_poll()
+        self.run_poll(healthy=False)
         self.assertEqual(self.info['State'],'Import failed')
         self.assertEqual(self.store.effects,['POST'])
         self.send.assert_not_called()
@@ -175,7 +175,7 @@ class Delivery(unittest.TestCase):
     def test_partial_or_imported_mail_never_reopens_when_move_fails(self):
         for state in ['Import failed','Imported']:
             self.hold(**{'State':state,'Last Checked':self.ago(61),'Job Key':'history:712'})
-            self.run_poll()
+            self.run_poll(healthy=state!='Imported')
             self.assertEqual(self.store.effects,[])
             self.send.assert_not_called()
 
@@ -189,7 +189,7 @@ class Delivery(unittest.TestCase):
 
     def test_missing_mime_retries_before_write_and_then_sends_once(self):
         self.get_message_mime.return_value=b''
-        self.run_poll()
+        self.run_poll(healthy=False)
         self.assertEqual(self.info['State'],'Import failed')
         self.assertTrue(self.info['Detail'].startswith('Failed while reading documents.'))
         self.assertNotIn('Job Key',self.info)
@@ -207,7 +207,7 @@ class Delivery(unittest.TestCase):
 
     def test_unconfirmed_original_upload_never_sends(self):
         with patch.object(self.store,'attach_file_to_row',side_effect=TimeoutError()):
-            self.run_poll()
+            self.run_poll(healthy=False)
         self.assertEqual(self.info['State'],'Import failed')
         self.assertEqual(self.info['Job Key'],'florence:91')
         self.send.assert_not_called()

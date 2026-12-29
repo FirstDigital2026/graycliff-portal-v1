@@ -277,9 +277,9 @@ class CrossMailbox(unittest.TestCase):
         self.c.list_recent_messages.return_value=[primary] if primary else []
         self.c.get_message_details.return_value=primary
 
-    def poll(self):
+    def poll(self,*,healthy=True):
         stats=op.run(self.c.store,self.c.db,monitor_intake=True)
-        self.assertTrue(stats['ok'])
+        self.assertEqual(stats['ok'],healthy)
         return stats
 
     def test_direct_stop_precedes_shared_dispatch_and_one_notice(self):
@@ -344,7 +344,7 @@ class CrossMailbox(unittest.TestCase):
         self.route(None,self.c.source)
         self.meta.side_effect=RuntimeError('offline')
         with patch('builtins.print'):
-            stats=self.poll()
+            stats=self.poll(healthy=False)
         self.assertEqual((stats['created'],stats['directCheckErrors']),(1,1))
         self.phone.assert_called_once()
         self.report.assert_called_once()

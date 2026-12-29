@@ -19,6 +19,43 @@ class SmartsheetError(RuntimeError):
     pass
 
 
+def validate_job_sheet(sheet, sheet_id, *, active, require_metadata=True):
+    """Reject truncated or ambiguous operational snapshots before using a row."""
+    def require(ok):
+        if not ok:
+            raise SmartsheetError("Incomplete job sheet response.")
+
+    require(isinstance(sheet,dict) and isinstance(sheet.get("columns"),list)
+            and isinstance(sheet.get("rows"),list))
+    rows,columns=sheet["rows"],sheet["columns"]
+    # A normalized in-memory store may supply only columns and rows. Never
+    # relax validation on an API envelope or on the real transport path.
+    if require_metadata or "id" in sheet or "totalRowCount" in sheet:
+        require(str(sheet.get("id"))==str(sheet_id) and type(sheet.get("totalRowCount")) is int
+                and sheet["totalRowCount"]==len(rows))
+        names=[c.get("title") for c in columns if isinstance(c,dict)]
+        required={"Task Name"}
+        if active:
+            required.update(("Status","Portal Intake Key","Portal Job Type","Portal Claimed By",
+                             "Assigned Technician","Portal Assigned At","Portal Project ID","City"))
+        require(all(names.count(name)==1 for name in required))
+    require(all(isinstance(c,dict) and c.get("id") is not None and c.get("title") for c in columns))
+    ids={str(c["id"]) for c in columns}
+    require(len(ids)==len(columns))
+    seen=set()
+    for row in rows:
+        require(isinstance(row,dict) and row.get("id") and isinstance(row.get("cells"),list))
+        rid=str(row["id"])
+        require(rid not in seen)
+        seen.add(rid)
+        used=set()
+        for cell in row["cells"]:
+            require(isinstance(cell,dict))
+            cid=str(cell.get("columnId"))
+            require(cid in ids and cid not in used)
+            used.add(cid)
+
+
 @dataclass
 class CacheItem:
     expires_at: float
@@ -114,11 +151,51 @@ class SmartsheetClient:
                 return cached.value
             self._cache.pop(key, None)
 
-        value = self._request(
-            "GET",
-            f"/sheets/{sheet_id}",
-            query={"include": "attachments,discussions", "exclude": "filteredOutRows"},
-        )
+        from operations_intake import AREA, SEARCH_SHEETS
+        if str(sheet_id) in {str(sid) for sid in SEARCH_SHEETS.values()}:
+            # User filters cannot hide a matching job, incident or transfer.
+            # Check page identity and version before combining large sheets.
+            query={"include":"attachments,discussions","pageSize":10000}
+            value=self._request("GET",f"/sheets/{sheet_id}",query=query)
+            if isinstance(value,dict) and isinstance(value.get("rows"),list):
+                if "totalRowCount" not in value:
+                    # Get Sheet can omit the count. An out-of-range page
+                    # repeats the last page. Confirm the tail on the very
+                    # same sheet version before treating this as complete.
+                    rows=value["rows"]
+                    tail=self._request("GET",f"/sheets/{sheet_id}",
+                                       query={"pageSize":1,"page":len(rows)+1})
+                    if (value.get("version") is None or not isinstance(tail,dict)
+                            or tail.get("id")!=value.get("id") or tail.get("version")!=value["version"]
+                            or tail.get("totalRowCount",len(rows))!=len(rows)
+                            or not isinstance(tail.get("rows"),list)
+                            or [r.get("id") for r in tail["rows"]]!=[r.get("id") for r in rows[-1:]]
+                            or any(r.get("rowNumber",i)!=i for i,r in enumerate(rows,1))):
+                        raise SmartsheetError("Job sheet length could not be verified.")
+                    value={**value,"totalRowCount":len(rows)}
+                total=value.get("totalRowCount")
+                page=1
+                while type(total) is int and len(value["rows"])<total:
+                    if not value["rows"] or value.get("version") is None:
+                        raise SmartsheetError("Incomplete job sheet response.")
+                    page+=1
+                    more=self._request("GET",f"/sheets/{sheet_id}",query={**query,"page":page})
+                    if (not isinstance(more,dict) or more.get("id")!=value.get("id")
+                            or more.get("version")!=value["version"] or more.get("totalRowCount")!=total
+                            or more.get("columns")!=value.get("columns")
+                            or not isinstance(more.get("rows"),list) or not more["rows"]):
+                        raise SmartsheetError("Job sheet changed during retrieval.")
+                    seen={r.get("id") for r in value["rows"]}
+                    if any(r.get("id") in seen for r in more["rows"]):
+                        raise SmartsheetError("Repeated job sheet page.")
+                    value["rows"].extend(more["rows"])
+            validate_job_sheet(value,sheet_id,active=str(sheet_id) in {str(sid) for sid in AREA.values()})
+        else:
+            value = self._request(
+                "GET",
+                f"/sheets/{sheet_id}",
+                query={"include": "attachments,discussions", "exclude": "filteredOutRows"},
+            )
         size = object_bytes(value, self.cache_item_bytes)
         with self._lock:
             if self.ttl > 0 and size <= self.cache_item_bytes:
