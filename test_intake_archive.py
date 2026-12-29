@@ -19,6 +19,9 @@ class Boards:
                      {'id':2,'title':'Portal Original Job Key','type':'TEXT_NUMBER'},
                      {'id':3,'title':'Portal Intake Key','type':'TEXT_NUMBER'},
                      {'id':4,'title':'Status','type':'PICKLIST','options':['Complete','Available']}]}}
+        self.sheets[8]={'name':archive.NAME,'id':8,'accessLevel':'OWNER','version':1,'rows':[],
+                        'workspace':{'id':7},
+                        'columns':[dict(c,id=c['id']+20) for c in self.sheets[self.history]['columns']]}
         self.files={}
         self.discussions={}
         for rid in (11,12,21,22):
@@ -39,6 +42,8 @@ class Boards:
             if path=='/shares':
                 assert query['sharingInclude']=='WORKSPACE'
                 return {'items':self.shares}
+            if int(parts[1]) not in self.sheets:
+                raise ValueError('Unknown destination.')
             sheet=self.sheets[int(parts[1])]
             if len(parts)==2:
                 return dict(deepcopy(sheet),totalRowCount=len(sheet['rows']))
@@ -52,11 +57,6 @@ class Boards:
             raise AssertionError(path)
         assert method=='POST' and retries==1
         self.writes.append((path,body))
-        if path=='/sheets':
-            assert set(body)=={'name','columns'}
-            self.sheets[8]={'name':body['name'],'id':8,'accessLevel':'OWNER','version':1,'rows':[],
-                            'columns':[dict(c,id=i+21) for i,c in enumerate(body['columns'])]}
-            return {'resultCode':0,'result':{'id':8}}
         assert path==f'/sheets/{self.history}/rows/move'
         assert body['to']=={'sheetId':8} and query=={'include':'attachments,discussions','ignoreRowsNotFound':'false'}
         if self.fail=='before':
@@ -82,7 +82,7 @@ class Archive(unittest.TestCase):
         self.store=Boards()
         self.conn=sqlite3.connect(':memory:')
         self.addCleanup(self.conn.close)
-        self.args={'expires':(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat(),'pairs':[[11,12],[21,22]]}
+        self.args={'destination':8,'expires':(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat(),'pairs':[[11,12],[21,22]]}
         self.rows=self.store.sheets[self.store.history]['rows']
 
     def call(self,**kwargs):
@@ -94,7 +94,7 @@ class Archive(unittest.TestCase):
         self.assertEqual([r['id'] for r in self.rows],[11,21])
         self.assertEqual(self.call(destination=8),dict(result,moved=0))
         self.assertEqual(self.call(),dict(result,moved=0))
-        self.assertEqual(len(self.store.writes),2)
+        self.assertEqual(len(self.store.writes),1)
         self.assertEqual(self.store.writes[-1][1]['rowIds'],[12,22])
 
     def test_changed_date_or_name_stops_before_write(self):
@@ -147,7 +147,7 @@ class Archive(unittest.TestCase):
         self.store.fail='version'
         with self.assertRaises(ValueError):
             self.call(destination=8)
-        self.assertEqual(len(self.store.writes),1)
+        self.assertEqual(len(self.store.writes),0)
         self.assertEqual(len(self.rows),4)
 
     def test_incomplete_listing_stops(self):
@@ -159,14 +159,14 @@ class Archive(unittest.TestCase):
     def test_lost_response_reads_both_ends_once(self):
         self.store.fail='after'
         self.assertEqual(self.call()['attachments'],39)
-        self.assertEqual(len(self.store.writes),2)
+        self.assertEqual(len(self.store.writes),1)
 
     def test_failure_before_commit_never_reissues(self):
         self.store.fail='before'
         for _ in range(2):
             with self.assertRaises(ValueError):
                 self.call()
-        self.assertEqual(len(self.store.writes),2)
+        self.assertEqual(len(self.store.writes),1)
         self.assertEqual(len(self.rows),4)
 
     def test_failed_verification_does_not_repeat_move(self):
@@ -174,7 +174,7 @@ class Archive(unittest.TestCase):
         for _ in range(2):
             with self.assertRaises(ValueError):
                 self.call()
-        self.assertEqual(len(self.store.writes),2)
+        self.assertEqual(len(self.store.writes),1)
 
 
 if __name__=='__main__':

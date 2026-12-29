@@ -146,6 +146,19 @@ class Direct(unittest.TestCase):
         self.assertTrue(all(c.args[0]=='GET' for c in self.get.call_args_list))
         return stats
 
+    def test_matched_tower_and_work_order_attachments(self):
+        basic=dict(type='Standard',city='Example',address=SITE,pid=PID)
+        m=mail('FW: PID '+PID+' FW: 8ZZ9999A - NTP & COP - RIP - '+SITE+', Example, SC','')
+        files=[{'name':'8ZZ9999A CHARTER COP NTP.zip'}]
+        self.assertTrue(direct._confirmed_order(basic,m,files))
+        self.assertFalse(direct._confirmed_order(dict(basic,address='43 Synthetic Rd'),m,files))
+        self.assertFalse(direct._confirmed_order(basic,m,[{'name':'8ZZ9998A CHARTER COP NTP.zip'}]))
+        order=dict(basic,wo='3999901',ntp_due='2026-01-01')
+        m=mail('NTP 3999901 PRISM '+PID,'')
+        self.assertTrue(direct._confirmed_order(order,m,[{'name':'WO_3999901.zip'}]))
+        self.assertFalse(direct._confirmed_order(order,m,[{'name':'WO_3999902.zip'}]))
+        self.assertFalse(direct._confirmed_order(dict(order,wo=PID),m,[{'name':'NTP.pdf'}]))
+
     def test_disabled_and_not_yet_activated(self):
         for config in ('',json.dumps(dict(self.config,after=self.ago(1)))):
             with patch.dict(os.environ,{direct.SETTING:config}):

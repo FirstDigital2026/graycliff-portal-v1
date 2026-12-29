@@ -1294,9 +1294,8 @@ def run_selected_repairs():
         return
     import traceback
     import re
-    import intake_phase_copy
     import intake_archive
-    for env,task in (('GRAYCLIFF_PHASE_RECOVERY',intake_phase_copy),('GRAYCLIFF_ARCHIVE_RECOVERY',intake_archive)):
+    for env,task in (('GRAYCLIFF_ARCHIVE_RECOVERY',intake_archive),):
         selection=os.environ.get(env,'').strip()
         if not selection:
             continue
@@ -1305,13 +1304,13 @@ def run_selected_repairs():
             print('Intake verification',task.__name__,'verified',result['verified'],'moved',result.get('moved',0),
                   'attachments',result.get('attachments',0),flush=True)
         except Exception as exc:
-            cause=exc.__context__ or exc
+            cause=exc
             frames=[f.lineno for f in traceback.extract_tb(cause.__traceback__) if f.filename.endswith(task.__name__+'.py')]
             code=re.search(r'\b(4\d\d|5\d\d|[1-9]\d{3})\b',str(cause)) if isinstance(cause,SmartsheetError) else None
-            print('Intake verification stopped',task.__name__,type(cause).__name__,frames,code[1] if code else '',flush=True)
+            print('Intake verification stopped',task.__name__,type(cause).__name__,frames,code[1] if code else '',getattr(cause.__cause__,'code',0),flush=True)
 
 
-if os.environ.get('GRAYCLIFF_PHASE_RECOVERY') or os.environ.get('GRAYCLIFF_ARCHIVE_RECOVERY'):
+if os.environ.get('GRAYCLIFF_ARCHIVE_RECOVERY'):
     threading.Thread(target=run_selected_repairs,daemon=True).start()
 
 
