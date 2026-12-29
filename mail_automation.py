@@ -316,11 +316,15 @@ def resolve_field_thread(store,token,e):
         base=None
     return resolve(store,token,e,base)
 
+def is_hands_off_notice(event):
+    return event['status'] == 'Field complete' and event.get('job', {}).get('type') in ('CRQ', 'Outage')
+
+
 def draft_event(e,route):
     job=e.get('job',{});complete=e['status']=='Field complete'
     outage=job.get('type')=='Outage'
     hands_off=complete and job.get('type')=='CRQ'
-    title='Hands off — job complete' if complete and (hands_off or outage) else ('Field work complete — moved to billing preparation' if complete else 'Outage progress update')
+    title='Hands off — job complete' if is_hands_off_notice(e) else ('Field work complete — moved to billing preparation' if complete else 'Outage progress update')
     location=', '.join(x for x in [job.get('title',''),job.get('city','')] if x)
     fields=[('Location',location),('Area',job.get('market',''))]
     if job.get('incidentId'):fields.append(('Incident',job['incidentId']))
@@ -461,7 +465,11 @@ def dispatch(db,event_id,store=None):
             # Keep the original route in the saved draft for duplicate detection.
             # Add the office copies to the outgoing message only, including retries.
             present = {address.casefold() for address in draft['to'] + draft['cc']}
-            draft['cc'] = draft['cc'] + [address for address in COMPLETION_OFFICE_CC if address.casefold() not in present]
+            completion_cc = COMPLETION_OFFICE_CC
+            hands_off_cc = os.getenv('GRAYCLIFF_HANDS_OFF_CC', '').strip()
+            if hands_off_cc and is_hands_off_notice(e):
+                completion_cc += (hands_off_cc,)
+            draft['cc'] = draft['cc'] + [address for address in completion_cc if address.casefold() not in present]
         transport=base64.b64encode(mime_message(draft))
         import billing_transport
         large_files=[]
