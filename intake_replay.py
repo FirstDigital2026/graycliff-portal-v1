@@ -204,13 +204,29 @@ def office_replay(selection):
         return
     token=graph.access_token()
     root=graph.GRAPH_ROOT+'/users/'+urllib.parse.quote(owner,safe='')
-    for info in direct._metadata(token,root,start,end):
+    import sys
+    def trace(frame,event,arg):
+        if not frame.f_code.co_filename.endswith('intake_direct_forms.py'):
+            return None
+        if event=='return' and not arg and frame.f_code.co_name in (
+                'recover','_push','_chain','_same_day','_construction','_enclosure'):
+            rejected.append(frame.f_lineno)
+        return trace
+    def rows():
+        # A few selected time windows avoid enumerating weeks of unrelated mail.
+        for low,high in json.loads(os.environ[SETTING]).get('windows',[]):
+            left,right=direct._time(low),direct._time(high)
+            if not start<=left<right<=end:
+                raise ValueError()
+            yield from direct._metadata(token,root,left,right)
+    for info in rows():
         if datetime.now(timezone.utc)>=expiry or not wanted:
             break
         key=fingerprint(info.get('internetMessageId',''))
         if key not in wanted:
             continue
         idx=wanted.pop(key)
+        rejected=[]
         stage='routing'
         try:
             if not direct.direct(info,owner):
@@ -223,7 +239,11 @@ def office_replay(selection):
                 raise ValueError()
             stage='evidence'
             boards=SimulatedBoards()
-            prepared=direct.prepare(boards,token,root,msg,())
+            try:
+                sys.settrace(trace)
+                prepared=direct.prepare(boards,token,root,msg,())
+            finally:
+                sys.settrace(None)
             if not prepared:
                 raise ValueError()
             msg,files,item=prepared
@@ -240,7 +260,7 @@ def office_replay(selection):
         except Exception as exc:
             import traceback
             location=[f.lineno for f in traceback.extract_tb(exc.__traceback__) if f.filename.endswith('intake_direct.py')]
-            result=[stage,category(exc),location[-1:]]
+            result=[stage,category(exc),location[-1:],rejected[:12]]
         print('Replay '+run_id+' '+json.dumps([[idx,result]],separators=(',',':')),flush=True)
     print('Replay '+run_id+' remaining '+str(len(wanted)),flush=True)
 

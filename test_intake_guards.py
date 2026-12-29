@@ -159,6 +159,14 @@ class Direct(unittest.TestCase):
         self.assertFalse(direct._confirmed_order(order,m,[{'name':'WO_3999902.zip'}]))
         self.assertFalse(direct._confirmed_order(dict(order,wo=PID),m,[{'name':'NTP.pdf'}]))
 
+    def test_plain_fallback_needs_identical_original_identity(self):
+        m=dict(self.msg,body={'contentType':'html','content':'<p>Forward</p>'})
+        answer=dict(m,body={'contentType':'text','content':'Forward from <demo@example.invalid>'})
+        with patch.object(direct.graph,'_request',return_value=answer):
+            self.assertIn('&lt;demo',direct._rendered('offline','https://example.invalid',m)['body']['content'])
+            answer['internetMessageId']='<different@example.invalid>'
+            self.assertIs(m,direct._rendered('offline','https://example.invalid',m))
+
     def test_disabled_and_not_yet_activated(self):
         for config in ('',json.dumps(dict(self.config,after=self.ago(1)))):
             with patch.dict(os.environ,{direct.SETTING:config}):

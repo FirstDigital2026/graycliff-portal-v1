@@ -1287,33 +1287,6 @@ if os.getenv('GRAYCLIFF_INTAKE_REPLAY', '').strip():
     run_selected_diagnostic()
 
 
-
-def run_selected_repairs():
-    from mail_automation import OWNER_SERVICE
-    if os.environ.get('RENDER_SERVICE_ID')!=OWNER_SERVICE:
-        return
-    import traceback
-    import re
-    import intake_archive
-    for env,task in (('GRAYCLIFF_ARCHIVE_RECOVERY',intake_archive),):
-        selection=os.environ.get(env,'').strip()
-        if not selection:
-            continue
-        try:
-            result=task.run(store,db,selection)
-            print('Intake verification',task.__name__,'verified',result['verified'],'moved',result.get('moved',0),
-                  'attachments',result.get('attachments',0),flush=True)
-        except Exception as exc:
-            cause=exc
-            frames=[f.lineno for f in traceback.extract_tb(cause.__traceback__) if f.filename.endswith(task.__name__+'.py')]
-            code=re.search(r'\b(4\d\d|5\d\d|[1-9]\d{3})\b',str(cause)) if isinstance(cause,SmartsheetError) else None
-            print('Intake verification stopped',task.__name__,type(cause).__name__,frames,code[1] if code else '',getattr(cause.__cause__,'code',0),flush=True)
-
-
-if os.environ.get('GRAYCLIFF_ARCHIVE_RECOVERY'):
-    threading.Thread(target=run_selected_repairs,daemon=True).start()
-
-
 @app.route("/healthz")
 def healthz():
     return {"ok": True, "app": APP_NAME}, 200

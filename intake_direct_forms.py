@@ -75,6 +75,13 @@ def recover(m, files, item):
         return None
     if item and any(item.get(k) for k in ('_packets','_format_fallback','_review_target','wo','incident_id','crq_id')):
         return None
+    raw = str((m.get('body') or {}).get('content') or '')
+    if len(raw)>100000 or re.search(r'(?i)<blockquote\b|gmail_quote',raw):
+        return None
+    raw=re.sub(r'(?is)<(?:head|style)\b[^>]*>.*?</(?:head|style)>|<!--.*?-->', '', raw)
+    raw=re.sub(r'(?i)\[cid:[^\]]{1,256}\]', '', raw)
+    raw=raw.replace('\u200b','').replace('\u200c','').replace('\ufeff','')
+    m=dict(m,body={'content':raw})
     subject = m['subject'].strip()
     note = ' '.join(assignments.cover_note(m).split())
     received = direct._time(m['receivedDateTime']).replace(tzinfo=None)
@@ -82,16 +89,15 @@ def recover(m, files, item):
         return _construction(m,files,note,received)
     # Only a bare forward belongs here. A new message over a previous
     # request can redirect the crew or update a dispatch already in flight.
-    preface = re.split(r'(?im)^(?:\. *\||get (?:\[)?outlook for|sent from my\b)',
+    preface = re.split(r'(?im)^[ \t]*(?:\. *(?:\||$)|get (?:\[)?outlook for|sent from my\b)',
                        assignments.current(m)[0],maxsplit=1)[0].strip(' .|*\r\n\t')
     if preface:
-        return None
-    raw = str((m.get('body') or {}).get('content') or '')
-    if len(raw)>100000 or re.search(r'(?i)<blockquote\b|gmail_quote',raw):
         return None
     raw = re.sub(r'<([\w.+%-]+@[\w.-]+)>',r' \1 ',raw)
     text = graph._plain_text(re.sub(r'</(?:div|li|tr)>|<hr\b[^>]*>', '\n', raw,flags=re.I))
     body = text.replace('\r','').replace('\xa0',' ').replace('**','')
+    body='\n'.join(line.strip() for line in body.splitlines() if line.strip())
+    body=re.sub(r'(?im)^(From|Sent|To|Cc|Subject)\s*:\s*',r'\1: ',body)
     chain = _chain(body,subject,received)
     if not chain:
         return None
