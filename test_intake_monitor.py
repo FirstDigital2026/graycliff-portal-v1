@@ -207,6 +207,24 @@ class Monitor(unittest.TestCase):
         self.assertEqual(len(self.messages),1)
         self.assertIn('UNCERTAIN',self.messages[0].get_content())
 
+    def test_busy_writer_retries_locally_without_repeating_alert_or_mailbox_read(self):
+        busy=sqlite3.OperationalError('write contention')
+        busy.sqlite_errorcode=sqlite3.SQLITE_BUSY
+        self.gaps.return_value=[('test','Test coverage')]
+        with patch.object(watch,'_setup',side_effect=[busy,None]),patch.object(watch.time,'sleep'):
+            stats=self.run_pass()
+        self.assertEqual(stats['watchDBRetry'],1)
+        self.assertEqual(len(self.messages),1)
+        self.pages_mock.assert_called_once()
+
+    def test_unavailable_check_is_visible_without_provider_payload(self):
+        result={}
+        with patch.object(watch,'_setup',side_effect=RuntimeError('provider payload')),patch('builtins.print') as log:
+            watch.reconcile(self.store,self.db,'test',1,result)
+        self.assertEqual(result,{'watchErrors':1,'watchErrorStep':'initialization'})
+        self.assertNotIn('provider payload',str(log.call_args))
+        self.assertFalse(self.messages)
+
     def test_loop_continues_after_early_failure_and_bad_objects(self):
         case=delivery.Delivery()
         self.addCleanup(case.doCleanups)
