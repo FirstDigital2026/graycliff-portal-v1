@@ -221,6 +221,9 @@ def sync_row(store,sid,rid,force=False):
 
 def _sync_row(store,sid,rid,force=False):
     sheet=ensure_columns(store,sid);cols={int(c['id']):c['title'] for c in sheet['columns']};row=next(r for r in sheet['rows'] if int(r['id'])==int(rid));values={cols.get(int(c['columnId'])):c.get('value','') for c in row['cells']}
+    from intake_tracking import office_hold
+    if office_hold(values):
+        return {'facts':0,'files':0,'officeOnly':len(row.get('attachments',[]))}
     try:old=json.loads(values.get(FILES_COLUMN) or '{}')
     except (ValueError,TypeError):old={}
     try:facts=json.loads(values.get(FACTS_COLUMN) or '{}')
@@ -293,6 +296,8 @@ def backfill(store,limit=1):
             return (str(v.get('Status','')).lower() in ('billed','canceled','cancelled','closed','complete'), '7061750' not in str(v))
         for row in sorted(sheet['rows'],key=priority):
             values={cols.get(int(c['columnId'])):c.get('value','') for c in row['cells']}
+            from intake_tracking import office_hold
+            if office_hold(values):continue
             try:policy=json.loads(values.get(FILES_COLUMN) or '{}')
             except (ValueError,TypeError):policy={}
             attachment_ids={str(a['id']) for a in row.get('attachments',[])}

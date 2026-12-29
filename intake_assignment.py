@@ -46,6 +46,21 @@ def current(message):
     return direct, trim(content[title.end():].lstrip())
 
 
+def cover_note(message):
+    """Keep the sender's own instructions above the Outlook signature table."""
+    direct = current(message)[0]
+    boundary = re.search(
+        r'\bGraycliff\s+Enterprises?\s+Solutions\b|\bCommunications\s*&\s*Broadband\s+Services\b',
+        direct, re.I)
+    prefix = direct[:boundary.start()] if boundary else direct
+    if boundary:
+        prefix = re.sub(
+            r"(?:^|\n)[ |*_]*[A-Za-z.'-]+(?:[ \t]+[A-Za-z.'-]+){1,3}\s+"
+            r"(?:Field Supervisor|Project Manager|Director of Operations|Construction Coordinator)"
+            r"(?:\s+[IV]+)?[ \t|_*\r\n]*$", "", prefix,flags=re.I)
+    return prefix.strip(' \n\t\r|*_')
+
+
 def market(city):
     # Directional town names only count when extracted from a city field.
     if city.casefold() == 'north':
@@ -94,7 +109,9 @@ def withheld_instruction(text):
     return bool(re.search(
         r"\b(?:please\s+)?(?:disregard|ignore)\s+(?:this|that|the)(?:\s+(?:one|job|request|assignment|email|order|message))?(?=\s*(?:[.!?,;]|$))"
         r"|\bduplicate[ ,.-]+(?:please\s+)?(?:ignore|disregard|do not (?:open|dispatch))\b"
-        r"|\b(?:pending (?:funding|authorization)|(?:awaiting|waiting (?:for|on)) (?:funding|(?:final )?approval|authorization)|"
+        r"|\b(?:(?:is|are|remains?|still|currently) (?:currently |temporarily )?on hold|"
+        r"hold off|please hold (?:this|the) (?:job|order|request)|(?:do not|don't) (?:proceed|start|dispatch)|"
+        r"not (?:yet )?approved(?: yet)?|pending (?:funding|authorization)|(?:awaiting|waiting (?:for|on)) (?:funding|(?:final )?approval|authorization)|"
         r"(?:funding|authorization|approval) (?:is |has been )?(?:still )?(?:pending|denied|withheld)|"
         r"(?:job|work|funding|request|order) (?:is |has )?not (?:yet |been )?approved)\b", text, re.I))
 

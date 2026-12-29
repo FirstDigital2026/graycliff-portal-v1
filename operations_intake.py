@@ -152,7 +152,7 @@ SPECTRUM_WORK_ORDER_LOGO = '9e39471d191fb62cae1444a49d8de42af400ea092587c2922683
 SPECTRUM_FORM_IDS = assignments.FORM_IDS
 
 
-def spectrum_branded_order(message, attachments, documents):
+def spectrum_branded_order(message, attachments, documents, *, other_vendor=False):
     """Recognize a direct Graycliff work order with a verified image-only logo."""
     sender = str(((message.get('from') or {}).get('emailAddress') or {}).get('address') or '').strip().lower()
     if not re.fullmatch(r'[^@\s]+@graycliffent\.com', sender):
@@ -184,7 +184,9 @@ def spectrum_branded_order(message, attachments, documents):
                 continue
             if not all(re.search(pattern, form, re.I | re.M) for pattern in (
                 r'^[ \t]*WORK ORDER[ \t]*$',
-                r'^[ \t]*Vendor Name:[ \t]*Graycliff Enterprise(?: Solutions(?:,?[ \t]+LLC)?)?[ \t]+Issued By:[ \t]*\S',
+                (r'^[ \t]*Vendor Name:[ \t]*(?![ \t]*Graycliff\b)\w[^\r\n]{1,70}?[ \t]+Issued By:[ \t]*\S'
+                 if other_vendor else
+                 r'^[ \t]*Vendor Name:[ \t]*Graycliff Enterprise(?: Solutions(?:,?[ \t]+LLC)?)?[ \t]+Issued By:[ \t]*\S'),
                 r'\bJob Address[ \t]+Site Contact Name\b',
                 r'^[ \t]*Work Order Details:',
             )):
@@ -1673,6 +1675,12 @@ def locate(store, item, linked=None):
                     and v.get('Portal Work Order') and not (match_pid or match_wo or match_crq or match_incident)
                     and closed_job(market, v)):
                 continue
+            if (item.get('_repeat_source') and address_exists and not same_thread and city_matches
+                    and not (match_pid or match_wo or match_crq or match_incident)
+                    and closed_job(market, v) and v.get('Portal Intake Key')!=item['_repeat_source']):
+                # An independently requested repeat fault is a new event.
+                # Preserve completed work and match a retry by its own source.
+                continue
             if address_exists and not city_matches and not match_pid and not match_wo:
                 raise ValueError('This street address already exists with a different city. Review before creating a job.')
             match_address = address_exists and city_matches
@@ -1785,10 +1793,19 @@ def message_item(store, message, attachments, *, allow_body_dispatch=True, allow
         ids = {m[1] for _,text in documents for m in assignments.FORM_IDS.finditer(text)}
         if ids - {audit[1]}:
             raise ValueError('The attached order and requested audit identify different projects.')
+    # Office-only records remain safe during delayed retries. Their creation
+    # cannot schedule a crew, release documents or generate an acknowledgment.
+    if allow_verified_regular and not fillin:
+        from intake_tracking import held_packet
+        tracking = held_packet(message, attachments, documents)
+        if tracking:
+            return tracking
     linked = thread_match(store,message)
     if not linked and allow_body_dispatch and not fillin:
         from intake_outage_evidence import forwarded_outage
-        if dispatch := forwarded_outage(message, attachments, documents):
+        from intake_site_recovery import recover_outage
+        if dispatch := (forwarded_outage(message, attachments, documents)
+                        or recover_outage(message, attachments, documents)):
             dispatch['email_deadline'] = email_deadlines.completion_deadline(message, dispatch['body'])
             return dispatch
     incident_target = None
@@ -1946,7 +1963,7 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
         except Exception:
             ensure_columns(store,sid,['Portal Project Setup Review'])
             write(store,sid,{'Portal Project Setup Review':'Project sheet/form setup needs office review; open Office project setup to retry.'},row['id'])
-    if market!='History':
+    if market!='History' and not item.get('_pending_order'):
         # Nonfinancial details and safe field documents are separate from the
         # retained original NTP/email. A document problem must not suppress dispatch.
         try:
@@ -1962,7 +1979,7 @@ def save_message(store, token, message, item, attachments, key, state, db=None, 
     # Preserve that existing workflow: an incoming email is source material,
     # not a field completion comment. Its full body and images are in the .eml
     # and extracted attachments above, with its receipt in the intake ledger.
-    if db is not None:
+    if db is not None and not item.get('_pending_order'):
         import intake_receipt
         options = {'separate':True} if message.get('_separate_packet') else {}
         state['acknowledgment']=intake_receipt.finish(store,db,token,jobkey,key,**options)
@@ -2013,6 +2030,25 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
     state.pop("acknowledgment",None)
     linked = thread_match(store,message)
     found = locate(store,item,linked)
+    pending = bool(item.get('_pending_order'))
+    if pending:
+        if (item.get('type')!='Standard' or item.get('market') not in AREA or not item.get('address')
+                or item.get('ntp_due') or item.get('planned_date') or item.get('crq_id') or item.get('incident_id')
+                or not item.get('_pending_reason') or not item.get('verified_work_package')
+                or not assignments.trusted(message) or not assignments.job_mailbox(message)):
+            raise ValueError('The held packet does not establish a verified office site.')
+        if linked and (not found or (linked[1],linked[2]['id'])!=(found[1],found[2]['id'])):
+            raise ValueError('The held packet does not match its existing email thread.')
+        if found:
+            existing = found[3]
+            if (found[0] not in (item['market'],'History')
+                    or any(item.get(k) and existing.get(c) and str(existing[c])!=item[k]
+                           for k,c in [('pid','Portal Project ID'),('wo','Portal Work Order')])
+                    or (existing.get('Portal Job Type') or 'Standard')!='Standard'
+                    or (item['city'] and existing.get('City') and
+                        item['city'].casefold()!=str(existing['City']).strip().casefold())
+                    or normalized_address(item['address']) != normalized_address(str(existing.get('Task Name','')).split('·')[-1])):
+                raise ValueError('A held packet conflicts with an existing job. Confirm before linking.')
     if '_packet_target' in item and item['_packet_target'] != ((found[1],found[2]['id']) if found else None):
         raise ValueError('A work packet changed during intake. Check the matching job before retrying.')
     if item.get('_cutover_source'):
@@ -2065,8 +2101,9 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                 raise ValueError('The issued order conflicts with an existing job identifier.')
     else:
         assignments.validate_new_light_forward(message, item)
-        if assignments.trusted(message) and '_review_target' not in item:
-            instruction, handoff = assignments.current(message)
+        if not pending and assignments.trusted(message) and '_review_target' not in item:
+            instruction = assignments.cover_note(message)
+            _, handoff = assignments.current(message)
             if (assignments.withheld_instruction(item['subject']+' '+instruction)
                     or (not instruction and assignments.withheld_instruction(handoff))):
                 raise ValueError('A duplicate or withheld request cannot start a new job.')
@@ -2076,7 +2113,7 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
                          r'already (?:been )?(?:completed|spliced)|(?:work|job) was (?:done|completed))\b',
                          ' '.join((instruction+' '+handoff).split()),re.I):
                 raise ValueError('Late paperwork for completed work requires an existing job.')
-        if (assignments.trusted(message) and '_review_target' not in item
+        if (not pending and assignments.trusted(message) and '_review_target' not in item
                 and not assignments.assignment_allowed(item['subject'], assignments.current(message)[0])):
             raise ValueError('Current message is not an active assignment. Check before opening a job.')
         market = item['market']
@@ -2088,7 +2125,13 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         sid = AREA[market]
         row,old = None,{}
     authority = {kind:value for kind,value in (item.get('printed_identifiers') or {}).items() if kind in ('pid','wo','crq_id')}
-    ensure_columns(store,sid,EXTRA+(['Portal Printed Identifiers'] if authority else []))
+    if pending and not row:
+        required = {'Status','Portal Hold Reason','Portal Hold Waiting'}
+        available = {c['title'] for c in store.get_sheet(sid,force=True)['columns']}
+        if not required <= available:
+            raise ValueError('Missing office hold columns. No job created.')
+    if not (pending and row):
+        ensure_columns(store,sid,EXTRA+(['Portal Printed Identifiers'] if authority else []))
     if retry_db is not None:
         # Only claim after job, routing, and sheet schema validation. A rejected email can
         # be retried after the parser or supported locations are updated.
@@ -2096,6 +2139,11 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             connection.execute('INSERT INTO portal_intake_review VALUES (?,?,?,?)', (
                 key, 'Automatic intake reconciliation', datetime.now(timezone.utc).timestamp(), '',
             ))
+    if pending and row:
+        # Only retain correspondence on a previous job. A later hold notice
+        # cannot change its status, IDs, assignments, due dates or field access.
+        state['updated'] += 1
+        return market,sid,row,str(old.get('Portal Job Type') or 'Standard'),closed_job(market,old)
     values = {'Portal Project ID':item['pid'] or old.get('Portal Project ID',''),
               'Portal Work Order':item['wo'] or old.get('Portal Work Order','')}
     # Existing CRQ classification and scheduled windows always take precedence.
@@ -2121,11 +2169,12 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             values['City'] = item['city']
     incoming=message.get('receivedDateTime') or now()
     newer=formats.newer_source(incoming,old.get('Portal Email Updated At'))
-    if item['ntp_due'] and not closed and newer:
+    if not pending and item['ntp_due'] and not closed and newer:
         values['Portal NTP Due Date'] = item['ntp_due']
         if jobtype in {'Standard','Project'} and not old.get('Portal Email Due Date'):
             values['Due Date'] = internal_due(item['ntp_due'])
-    values.update(email_deadlines.deadline_values(item, old, message, key, not closed, jobtype))
+    if not pending:
+        values.update(email_deadlines.deadline_values(item, old, message, key, not closed, jobtype))
     if jobtype=='CRQ' and item.get('planned_date') and not closed and newer and not old.get('Portal Planning Audit') and not old.get('Portal Office Due Date'):
         values.update({'Portal Planned Date':item['planned_date'],'Due Date':item['planned_date'],'Portal Work Shift':item.get('work_shift') or old.get('Portal Work Shift') or 'Night'})
         ensure_columns(store,sid,['Portal Planned Date','Portal Work Shift'])
@@ -2145,6 +2194,8 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         if len(prior)>1:
             raise ValueError('Multiple jobs carry this exact email key. Check the existing jobs before linking.')
         if prior:
+            if pending:
+                raise ValueError('An existing source key could not be matched to the held job.')
             row = prior[0]
         else:
             incident = (item.get('incident_id') or 'EV-'+hashlib.sha256(key.encode()).hexdigest()[:12].upper()) if jobtype=='Outage' else ''
@@ -2152,6 +2203,11 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             values.update({'Task Name':(item['pid']+' · ' if item['pid'] else '')+item['address'],
                            'City':item['city'],'Portal Intake Key':key,'Portal Incident ID':incident,
                            'Notes':'Email intake: '+item['subject']+planning_note+'\n'+item['body'][:3000]})
+            if pending:
+                values.update({'Status':'On hold', 'Portal Hold Reason':item['_pending_reason'],
+                               'Portal Hold Waiting':item.get('_waiting_for') or
+                                   'Awaiting written release from Graycliff before scheduling or dispatch.',
+                               'Notes':'On hold. '+item['_pending_reason']+'\n'+values['Notes']})
             if jobtype=='Outage' and not item.get('_defer_on_call'):
                 from zoneinfo import ZoneInfo
                 today = datetime.now(ZoneInfo('America/New_York')).strftime('%Y-%m-%dT%H:%M')
@@ -2164,8 +2220,19 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
             row = create_job_once(store, sid, values, key, db if (
                 db is not None and retry_db is None and '_review_target' not in item and not message.get('_separate_packet')) else None)
             state['_saved_job_key'] = market.lower()+':'+str(row['id'])
+            if pending:
+                saved = vals(sheet,row)
+                if 'Portal Intake Key' not in saved:
+                    refreshed = store.get_sheet(sid,force=True)
+                    saved = vals(refreshed,next((r for r in refreshed['rows'] if r['id']==row['id']),{}))
+                if (any(str(saved.get(field) or '')!=str(values.get(field) or '') for field in
+                        ('Status','Portal Hold Reason','Portal Hold Waiting','Task Name','City',
+                         'Portal Intake Key','Portal Project ID','Portal Work Order','Portal Job Type'))
+                        or any(saved.get(field) for field in ('Portal Claimed By','Portal Assigned At',
+                                 'Assigned Technician','Due Date','Portal Planned Date','Portal NTP Due Date'))):
+                    raise RuntimeError('The new job could not be confirmed on hold. Check the existing row.')
             state['created'] += 1
-            if db is not None:
+            if db is not None and not pending:
                 import intake_receipt
                 intake_receipt.reserve(db,market.lower()+':'+str(row['id']),key)
     else:
@@ -2823,6 +2890,8 @@ def run(store, db):
                 try:
                     held_attachments = graph.list_attachments(token, message['id'], inline_content=False)
                     held_attachments = formats.enrich_push_parent(token, message, held_attachments)
+                    from intake_site_recovery import hydrate
+                    held_attachments = hydrate(token, message, held_attachments)
                 except Exception:
                     stats['reviewRetryDeferred'] = stats.get('reviewRetryDeferred', 0) + 1
                     if key in prewrite:
@@ -2883,6 +2952,8 @@ def run(store, db):
                     if attachments is None:
                         attachments = graph.list_attachments(token,message['id'],inline_content=False)
                         attachments = formats.enrich_push_parent(token,message,attachments)
+                        from intake_site_recovery import hydrate
+                        attachments = hydrate(token, message, attachments)
                     from billing_closeout import candidate as is_issued_bill, ingest as close_issued_bill
                     from financial_workflow import record as workflow_record
                     if is_issued_bill(message,attachments):
@@ -2987,7 +3058,9 @@ def run(store, db):
                     if not reply_job and item.get('_source_followup'):
                         detail = intake_alert_detail(db, token, key, message, detail+' '+item['_source_followup'], job_key=jobkey)
                     if not reply_job and stats.get('acknowledgment'):detail+=' Receipt acknowledgment: '+stats['acknowledgment']+'.'
-                    if not reply_job and key not in scope_recovery_keys:
+                    if not reply_job and item.get('_pending_order'):
+                        detail += ' Office tracking only. No acceptance or dispatch. '+item['_pending_reason']
+                    if not reply_job and not item.get('_pending_order') and key not in scope_recovery_keys:
                         try:
                             phone = notify_import_assignment(store,jobkey,key)
                             if phone:detail+=' Phone alert: '+phone.get('detail','Delivery needs attention.')
