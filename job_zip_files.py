@@ -28,12 +28,24 @@ def inventory(store):
         columns = {str(c['id']): c['title'] for c in sheet.get('columns', [])}
         for row in sheet.get('rows', []):
             values = {columns.get(str(c['columnId'])): c.get('value', '') for c in row.get('cells', [])}
-            if str(values.get('Status', '')).casefold() in {'billed', 'canceled', 'cancelled', 'closed'} or values.get('Portal Billing Status') == 'Submitted':
+            if 'Task Name' in columns.values() and not str(values.get('Task Name') or '').strip():
                 continue
-            for attachment in row.get('attachments', []):
+            if (str(values.get('Status') or '').strip().casefold() in
+                    {'billed','canceled','cancelled','closed','withdrawn','removed','on hold','held','hold'}
+                    or values.get('Portal Billing Status') == 'Submitted' or values.get('Portal Original Job Key')):
+                continue
+            attachments=row.get('attachments') or []
+            if len(attachments)>=100:
+                # The sheet view may omit both the archive and previously extracted members.
+                try:
+                    attachments=store.list_row_attachments(sid,row['id'])
+                except Exception:
+                    LOG.warning('Could not verify complete archive inventory for row %s',row['id'])
+                    continue
+            for attachment in attachments:
                 name = str(attachment.get('name', '')).lower()
                 if attachment.get('attachmentType', 'FILE') == 'FILE' and name.endswith('.zip') and not re.fullmatch(r'email-[a-f0-9]{20}\.eml\.zip', name):
-                    yield sid, row['id'], {**attachment, '_row_names': [a['name'] for a in row.get('attachments', [])]}
+                    yield sid, row['id'], {**attachment, '_row_names': [a['name'] for a in attachments]}
 
 
 def attach_members(store, sid, rid, members):

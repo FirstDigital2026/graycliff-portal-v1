@@ -63,6 +63,13 @@ def _hold_reference(fields,message,stamp):
           'Portal Printed Identifiers','Portal Incident ID','Portal Email Threads')
     sender=message['from']['emailAddress']['address'].strip().lower()
     context=[sender,message.get('conversationId'),stamp]+[str(fields.get(k) or '') for k in keys]
+    # Include manual office and field changes even when no due date was edited.
+    # Empty optional columns must not invalidate earlier hold references.
+    for name in ('Manager notes','Portal Project Note','Portal Field Instructions',
+                 'Portal Field Audit','Portal Last Field Update','Portal Reassignment Audit',
+                 'Portal Email Due Instruction','Portal Market','OLT or Job Address','Physical Address'):
+        if fields.get(name):
+            context.append([name,str(fields[name])])
     return _HOLD_WAITING+' Hold reference '+hashlib.sha256(json.dumps(context).encode()).hexdigest()[:20]+'.'
 
 
@@ -75,6 +82,32 @@ def _effective_time(message):
     if any(not d.tzinfo for d in dates):
         raise ValueError('Missing time zone.')
     return max(dates).astimezone(ZoneInfo('America/New_York'))
+
+
+def needs_window(message,item):
+    """A request to arrange a cutover is work, but it is not a booked window."""
+    if (item.get('type')!='CRQ' or item.get('planned_date') or item.get('incident_id')
+            or item.get('_pending_order') or '_review_target' in item or not _trusted(message)
+            or not item.get('pid') or not item.get('address') or not item.get('city')
+            or not item.get('market') or _REPLY.match(str(message.get('subject') or ''))):
+        return False
+    note=_direct(message)
+    if (not re.search(r'\b(?:when (?:do|would|can|should) (?:you|we) (?:want to |like to )?'
+                      r'(?:schedule|set(?: up)?|book) (?:up )?(?:the |this |a )?(?:CRQ|cut ?over)'
+                      r'|(?:need(?:s)?|require[sd]?) (?:a |the )?(?:CRQ|cut ?over) to be scheduled'
+                      r'|(?:please |need to )schedule (?:the |a )?(?:CRQ|cut ?over))\b',note,re.I)
+            or re.search(r"\b(?:not|never|don't|if|unless|cancel\w*|ignore|disregard|already|instead|"
+                         r"incorrect|mistake|confirmed|on hold|reschedul\w*)\b",note,re.I)):
+        return False
+    # Ordinary intake validates the packet, location and phase before calling this.
+    # Require an issued order, plan-backed site or the same PID and site in the subject.
+    import operations_intake as op
+    subject=str(message.get('subject') or '')
+    in_subject=(re.search(r'(?<!\d)'+re.escape(str(item['pid']))+r'(?!\d)',subject)
+                and any(op.normalized_address(match[0])==op.normalized_address(item['address'])
+                        for match in re.finditer(r'\b'+assignments._STREET+r'\b',subject,re.I)))
+    return bool(item.get('verified_work_package') or item.get('_ntp_confirmed')
+                or item.get('_verified_work_order') or item.get('wo') or in_subject)
 
 
 def check_window(message,item):
@@ -105,7 +138,9 @@ def _explicit_clearance(message,old,item,values,note):
             or item.get('_outage_reply') or item.get('email_deadline') or message.get('hasAttachments')
             or old.get('Portal Job Type')!='Standard' or not old.get('Portal Intake Key')
             or any(old.get(k) for k in ('Portal Assigned At','Portal Claimed By','Assigned Technician',
-                        'Portal Planned Date','Portal Field Document Review','Portal Job Type Audit'))):
+                        'Portal Planned Date','Portal Field Document Review','Portal Job Type Audit',
+                        'Portal Field Audit','Portal Last Field Update','Portal Reassignment Audit',
+                        'Portal NOC Closed By','Date Started','Work Performed'))):
         return False
     try:
         received=_effective_time(message).date()
@@ -322,7 +357,9 @@ def apply_followup(message,old,item,values,*,same_thread,closed):
         if (same_thread and old.get('Portal Intake Key') and state in ('','available','new','unassigned','not started')
                 and old.get('Portal Job Type') in ('Standard','Project')
                 and not any(old.get(k) for k in ('Portal Assigned At','Portal Claimed By','Assigned Technician',
-                                                 'Portal Hold Reason','Portal Hold Waiting','Portal Planned Date'))
+                                                 'Portal Hold Reason','Portal Hold Waiting','Portal Planned Date',
+                                                 'Portal Field Audit','Portal Last Field Update','Portal NOC Closed By',
+                                                 'Date Started','Work Performed'))
                 and not locked and not item.get('_outage_reply') and not release and not _READY.search(note)
                 and not (_UNCERTAIN.search(note) or re.search(
                     r"\b(?:don't|do not|never) (?:hold|pause|stop|put|place|keep)\b",note,re.I))):
