@@ -1,5 +1,6 @@
 """Route issued Spectrum jobs using the job column and corroborated work packets."""
 import re
+from datetime import datetime
 
 import graph_import as graph
 import intake_assignment as assignments
@@ -173,6 +174,7 @@ def issued_order(message, attachments, documents, category):
     ids = {m.groups() for _, text in forms for m in assignments.FORM_IDS.finditer(text)}
     wo = due = ''
     permit = None
+    purchase_order = False
     if ids:
         if len(ids) > 1:
             raise ValueError('Multiple work orders are attached. Separate the job packets.')
@@ -181,11 +183,22 @@ def issued_order(message, attachments, documents, category):
         pid, wo = ids.pop()
         sites = set()
         for _, text in forms:
+            purchase_form = bool(re.search(r'(?im)^[ \t]*PURCHASE ORDER[ \t]*$', text))
             if not all(re.search(field, text, re.I | re.M) for field in (
-                    r'^[ \t]*WORK[ \t]+ORDER[ \t]*\r?$', r'\bVendor\s+Name\s*:\s*Graycliff\s+Enterprises?\b',
+                    r'^[ \t]*(?:WORK|PURCHASE)[ \t]+ORDER[ \t]*\r?$', r'\bVendor\s+Name\s*:\s*Graycliff\s+Enterprises?\b',
                     r'\bIssued\s+By\s*:', r'\bWork\s+Order\s+Details\s*:', r'\bEst\.?\s*Completion\s*:')):
                 return None
-            sites.update(_issued_sites(text))
+            if purchase_form:
+                # A purchase order can be forwarded for reference. Require a
+                # current Graycliff handoff and an affirmative carrier dispatch.
+                if not (assignments.trusted(message) and re.search(r'\bdue\s+date\b|\b(?:due|complete)\s+by\b', direct, re.I)
+                        and re.search(r'\b(?:here is the job|please (?:splice|proceed|complete)|splicing only)\b', forwarded, re.I)
+                        and re.search(r'\bPO\s*#\s*:\s*\d+\b', text, re.I)):
+                    return None
+                purchase_order = True
+                sites.update((street, city, 'SC') for street, city in assignments._form_sites(text))
+            else:
+                sites.update(_issued_sites(text))
         if len(sites) > 1:
             raise ValueError('The work order lists more than one site.')
         if not sites:
@@ -194,11 +207,23 @@ def issued_order(message, attachments, documents, category):
         # Existing SC assignments already support subject corrections and
         # units. Require full street and city corroboration for an owned
         # forward that would otherwise not qualify for this path.
-        if state == 'SC' and city.casefold() in assignments._TOWNS and not cutover:
+        if state == 'SC' and city.casefold() in assignments._TOWNS and not cutover and not purchase_order:
             if (assignments.trusted(message) or evidence.PRINT_FIELDS['pid'].search(subject) or not re.search(
                     r'\b'+re.escape(address)+r'[ ,.]+'+re.escape(city)+r'[ ,]+SC\b', subject, re.I)):
                 return None
         due = graph._extract_work_order_document(forms, wo).get('due_date', '')
+        if purchase_order and not due:
+            dates = {match[1] for _, text in forms if (match := re.search(
+                r'\bEst\.?[ \t]+Completion[ \t]*:[ \t]*([A-Za-z]+[ \t]+\d{1,2},[ \t]+\d{4})', text, re.I))}
+            if len(dates) == 1:
+                for date_format in ('%b %d, %Y', '%B %d, %Y'):
+                    try:
+                        due = datetime.strptime(next(iter(dates)), date_format).date().isoformat()
+                        break
+                    except ValueError:
+                        continue
+            if not due:
+                return None
     else:
         if not (assignments.trusted(message) and forwarded):
             return None
@@ -242,4 +267,4 @@ def issued_order(message, attachments, documents, category):
     return dict(pid=authority.get('pid', pid), wo=authority.get('wo', wo), address=address, city=city, market=market,
                 type=category, subject=subject, body=graph._plain_text(raw), ntp_due=due,
                 crq_id=crq, incident_id='', printed_identifiers=authority, verified_work_package=True,
-                _verified_work_order=bool(forms), _ntp_confirmed=bool(forms))
+                _verified_work_order=bool(forms), _ntp_confirmed=bool(forms), _purchase_order_handoff=purchase_order)

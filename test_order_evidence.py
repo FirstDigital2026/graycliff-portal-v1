@@ -1,5 +1,6 @@
 """Offline regressions for work-order forms and Spectrum permit handoffs."""
 import unittest
+from unittest.mock import patch
 
 import operations_intake as op
 from intake_order_evidence import issued_order
@@ -17,6 +18,25 @@ def forward(subject, request, direct=''):
 
 
 class IssuedOrderTests(unittest.TestCase):
+    def test_purchase_order_supplies_identity_for_an_unnumbered_forward(self):
+        msg = forward('Subdivision splicing', 'Here is the job. This is for splicing only.',
+                      'The due date for this one is 1.8.27')
+        _, text = order('Graniteville', '42 Example Run')[0]
+        text = text.replace('WORK ORDER', 'PURCHASE ORDER').replace(
+            'Est. Completion: 01/02/2027', 'PO #: 4500099999\nEst. Completion: Jan 8, 2027').replace(
+            '42 Example Run'.ljust(39)+'NAME\n'+' '*34+'Graniteville, SC 29803',
+            '42 Example Run  Graniteville SC\n'+' '*34+'29803')
+        documents = [('Purchase Order.pdf', text)]
+        item = op.parse(msg, [], documents=documents)
+        self.assertEqual((item['pid'], item['wo'], item['address'], item['market'], item['ntp_due']),
+                         ('7999800', '3999901', '42 Example Run', 'Columbia', '2027-01-08'))
+        existing = ('Columbia', 1, {'id': 2}, {'Portal Intake Key': 'older-source'})
+        with patch.object(op, 'thread_match', return_value=None), patch.object(op, 'locate', return_value=existing):
+            with self.assertRaisesRegex(op.GuardReview, 'already on an existing job'):
+                op.save_job_row(None, msg, item, 'new-source', {}, None)
+        reference = forward('Subdivision splicing', 'This is for reference only.', 'The due date is 1.8.27')
+        self.assertIsNone(issued_order(reference, [], documents, 'Standard'))
+
     def test_authoritative_columns_and_state_specific_territory(self):
         message = forward('NTP for light push', 'Dispatch office at 80 Other Rd, Columbia, SC')
         for city, state, area in [('Maxton', 'NC', 'Florence'), ('Laurinburg', 'NC', 'Florence'),

@@ -2203,6 +2203,8 @@ def save_job_row(store, message, item, key, state, db, retry_db=None):
         return save_followup(store,message,item,key,state,linked)
     prepare_incident(message,item)
     found = locate(store,item,linked)
+    if item.get('_purchase_order_handoff') and found and str(found[3].get('Portal Intake Key','')) != key:
+        raise GuardReview('The attached purchase order is already on an existing job. Confirm the work order for this separate dispatch before saving.')
     pending = bool(item.get('_pending_order'))
     escalation = item.get('_outage_reply')
     item.pop('_auto_assignment',None)
